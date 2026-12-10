@@ -1,0 +1,47 @@
+metadata:
+  project: DCON2027 屋外模擬屋根実験装置
+  phase: 1
+  repo_name: yukimiru_hardware
+  owner: DCON2027 Hardware Team
+  last_updated: "2026-12-10"
+  status: draft
+
+experiment:
+  title: 屋外模擬屋根実験（Phase1）
+  objectives:
+    - 実大近似屋根モデルの構築
+    - 荷重実験の再現性確認
+    - センサ配置・計測方法の検討
+    - CAD/CAE モデルの骨格作成
+
+structure:
+  # Phase1 では寸法は仮置き。単位体系は mm, kg, N。
+  overall_width: null
+  overall_length: null
+  eave_height: null
+  roof_pitch_deg: null
+  bay_spacing: null
+  purlin_spacing: null
+  base_frame:
+    material: SUS304 角パイプ（仮）
+    section: □-50x50x3（仮）
+  roof_panel:
+    material: ガルバリウム鋼板（仮）
+    thickness_mm: null
+
+loads:
+  # Phase1 では荷重数値は仮置き。単位は kN/m2, m/s, kN。
+  dead_load_kn_m2: null
+  live_load_kn_m2: null
+  snow_load_kn_m2: null
+  wind_speed_ms: null
+  point_test_load_kn: null
+
+tolerances:
+  fabrication_mm: 2.0
+  assembly_mm: 5.0
+  measurement_percent: 2.0
+
+notes: |
+  本 YAML は Phase1 の骨格定義です。
+  具体的な寸法・荷重・材料値は後続 Issue で確定させ、null 値を置き換えます。

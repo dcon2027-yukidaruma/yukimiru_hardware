@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Large CAD/CAE binaries (managed via Google Drive)
+*.step
+*.stp
+*.fcstd
+*.fcstd1
+*.cas
+*.mesh
+*.msh
+*.vtk
+*.cdb
+*.db
+
+# Temporary outputs
+*.log
+*.tmp
+out/
+dist/
+build/

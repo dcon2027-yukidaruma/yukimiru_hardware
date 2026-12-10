@@ -1,0 +1,38 @@
+version: "0.1.0"
+
+unit_system:
+  length: mm
+  force: N
+  mass: kg
+  stress: MPa
+  density: kg/m3
+
+materials:
+  SS400_placeholder:
+    name: SS400（仮）
+    density: null
+    young_modulus: null
+    yield_strength: null
+    notes: 一般構造用圧延鋼材。数値は後続 Issue で設定。
+
+  SUS304_placeholder:
+    name: SUS304（仮）
+    density: null
+    young_modulus: null
+    yield_strength: null
+    notes: ステンレス鋼。数値は後続 Issue で設定。
+
+  AL6061_placeholder:
+    name: A6061-T6（仮）
+    density: null
+    young_modulus: null
+    yield_strength: null
+    notes: アルミ合金。数値は後続 Issue で設定。
+
+  GALVALUME_placeholder:
+    name: ガルバリウム鋼板（仮）
+    density: null
+    young_modulus: null
+    yield_strength: null
+    thickness_mm: null
+    notes: 屋根板材。数値は後続 Issue で設定。

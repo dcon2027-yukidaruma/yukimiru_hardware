@@ -1,0 +1,11 @@
+part_id,name,material,quantity,unit,supplier,status,cad_file,notes
+FRAME-001,ベースフレーム主柱,SUS304_placeholder,4,pcs,,draft,,寸法確定後に追記
+FRAME-002,ベースフレーム横梁,SUS304_placeholder,4,pcs,,draft,,寸法確定後に追記
+FRAME-003,柱脚部プレート,SUS304_placeholder,8,pcs,,draft,,寸法確定後に追記
+ROOF-001,屋根パネルユニット,GALVALUME_placeholder,6,pcs,,draft,,寸法確定後に追記
+ROOF-002,パーリン,SS400_placeholder,8,pcs,,draft,,寸法確定後に追記
+ROOF-003,垂木,SS400_placeholder,16,pcs,,draft,,寸法確定後に追記
+HARDWARE-001,M12 高力ボルト,SS400_placeholder,32,pcs,,draft,,詳細仕様は後で確定
+HARDWARE-002,アンカーボルト,SS400_placeholder,16,pcs,,draft,,
+SENSOR-001,ひずみゲージ,,8,pcs,,draft,,計測位置確定後に追記
+SENSOR-002,変位計,,4,pcs,,draft,,

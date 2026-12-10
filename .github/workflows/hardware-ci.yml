@@ -1,0 +1,52 @@
+name: Hardware CI (Phase1)
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  config-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run pytest
+        run: pytest -q
+
+      - name: Validate YAML schemas
+        run: |
+          python - <<'PY'
+          from params.schema import load_project_spec, load_materials
+          load_project_spec()
+          load_materials()
+          print("schema OK")
+          PY
+
+      - name: BOM CSV lint
+        run: |
+          python - <<'PY'
+          import csv
+          with open("bom/parts_master.csv", encoding="utf-8", newline="") as f:
+              rows = list(csv.DictReader(f))
+          print(f"BOM rows: {len(rows)}")
+          print("csv OK")
+          PY
+
+      - name: Placeholder checks
+        run: |
+          echo "TODO: CAD/CAE artifact checks will be added when binary files are committed."
+          echo "TODO: Add FreeCAD/OpenFOAM CLI validation steps in later phases."
