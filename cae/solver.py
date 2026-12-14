@@ -1,0 +1,382 @@
+"""汎用1D空間梁直接剛性法ソルバー。"""
+from __future__ import annotations
+
+import numpy as np
+
+from .models import (
+    AnalysisResult,
+    BeamElement,
+    ElementEndForces,
+    FrameModel,
+    Section,
+)
+
+_VERTICAL_TOLERANCE = 1.0e-6
+
+
+def _node_dofs(node_idx: int) -> list[int]:
+    base = node_idx * 6
+    return list(range(base, base + 6))
+
+
+def _element_dofs(element: BeamElement, node_index: dict[str, int]) -> list[int]:
+    return _node_dofs(node_index[element.node_i_id]) + _node_dofs(node_index[element.node_j_id])
+
+
+def _rotation_matrix(e_x: np.ndarray, roll_rad: float) -> np.ndarray:
+    """局所軸 e_x から右ねじの (e_x, e_y, e_z) を構築し、roll_rad だけ回転させる。"""
+    if abs(e_x[2]) > 1.0 - _VERTICAL_TOLERANCE:
+        r = np.array([1.0, 0.0, 0.0])
+    else:
+        r = np.array([0.0, 0.0, 1.0])
+
+    e_y = r - np.dot(r, e_x) * e_x
+    norm = float(np.linalg.norm(e_y))
+    if norm < 1.0e-12:
+        r = np.array([1.0, 0.0, 0.0])
+        e_y = r - np.dot(r, e_x) * e_x
+        norm = float(np.linalg.norm(e_y))
+    e_y /= norm
+
+    e_z = np.cross(e_x, e_y)
+
+    if abs(roll_rad) > 0.0:
+        cy, sy = np.cos(roll_rad), np.sin(roll_rad)
+        e_y_rot = cy * e_y + sy * e_z
+        e_z_rot = -sy * e_y + cy * e_z
+        e_y, e_z = e_y_rot, e_z_rot
+
+    return np.vstack([e_x, e_y, e_z])
+
+
+def _transformation_matrix(lambda_mat: np.ndarray) -> np.ndarray:
+    """3x3 回転行列 lambda を 12x12 ブロック対角行列に拡張する。"""
+    T = np.zeros((12, 12), dtype=float)
+    blocks = [(0, 0), (3, 3), (6, 6), (9, 9)]
+    for row, col in blocks:
+        T[row : row + 3, col : col + 3] = lambda_mat
+    return T
+
+
+def _local_stiffness(element: BeamElement, length_m: float) -> np.ndarray:
+    """12x12 局所剛性マトリクスを返す。"""
+    E = element.material.youngs_modulus_pa
+    G = element.material.shear_modulus_pa
+    A = element.section.area_m2
+    Iy = element.section.moment_of_inertia_y_m4
+    Iz = element.section.moment_of_inertia_z_m4
+    J = element.section.torsional_constant_m4
+    L = length_m
+    L2 = L * L
+    L3 = L2 * L
+
+    k = np.zeros((12, 12), dtype=float)
+
+    # 軸
+    axial = E * A / L
+    k[0, 0] += axial
+    k[0, 6] -= axial
+    k[6, 0] -= axial
+    k[6, 6] += axial
+
+    # ねじり
+    torsion = G * J / L
+    k[3, 3] += torsion
+    k[3, 9] -= torsion
+    k[9, 3] -= torsion
+    k[9, 9] += torsion
+
+    # x-y 面曲げ (自由度: uy, rz)
+    EI_z = E * Iz / L3
+    kz = EI_z * np.array(
+        [
+            [12.0, 6.0 * L, -12.0, 6.0 * L],
+            [6.0 * L, 4.0 * L2, -6.0 * L, 2.0 * L2],
+            [-12.0, -6.0 * L, 12.0, -6.0 * L],
+            [6.0 * L, 2.0 * L2, -6.0 * L, 4.0 * L2],
+        ]
+    )
+    dofs_z = [1, 5, 7, 11]
+    k[np.ix_(dofs_z, dofs_z)] += kz
+
+    # x-z 面曲げ (自由度: uz, ry, theta_y = -dw/dx)
+    EI_y = E * Iy / L3
+    ky = EI_y * np.array(
+        [
+            [12.0, -6.0 * L, -12.0, -6.0 * L],
+            [-6.0 * L, 4.0 * L2, 6.0 * L, 2.0 * L2],
+            [-12.0, 6.0 * L, 12.0, 6.0 * L],
+            [-6.0 * L, 2.0 * L2, 6.0 * L, 4.0 * L2],
+        ]
+    )
+    dofs_y = [2, 4, 8, 10]
+    k[np.ix_(dofs_y, dofs_y)] += ky
+
+    return k
+
+
+def _equivalent_nodal_load_local(length_m: float, q_local: np.ndarray) -> np.ndarray:
+    """局所座標系の等価節点荷重ベクトル（12自由度）を返す。
+
+    q_local = [qx, qy, qz, tx] （単位：N/m, N/m, N/m, N·m/m）
+    """
+    L = length_m
+    f = np.zeros(12, dtype=float)
+
+    qx, qy, qz, tx = q_local
+
+    # 軸方向
+    f[0] += qx * L / 2.0
+    f[6] += qx * L / 2.0
+
+    # ねじり
+    f[3] += tx * L / 2.0
+    f[9] += tx * L / 2.0
+
+    # x-y 面曲げ
+    f[1] += qy * L / 2.0
+    f[5] += qy * L * L / 12.0
+    f[7] += qy * L / 2.0
+    f[11] -= qy * L * L / 12.0
+
+    # x-z 面曲げ (theta_y = -dw/dx)
+    f[2] += qz * L / 2.0
+    f[4] -= qz * L * L / 12.0
+    f[8] += qz * L / 2.0
+    f[10] += qz * L * L / 12.0
+
+    return f
+
+
+def _internal_forces_at(
+    x_m: float,
+    length_m: float,
+    f_i: np.ndarray,
+    f_j: np.ndarray,
+    q_local: np.ndarray,
+) -> np.ndarray:
+    """要素局所座標 x_m における内部断面力 [N, Vy, Vz, Tx, My, Mz] を返す。"""
+    qx, qy, qz, tx = q_local
+    N = -f_i[0] - qx * x_m
+    Vy = -f_i[1] - qy * x_m
+    Vz = -f_i[2] - qz * x_m
+    T = -f_i[3] - tx * x_m
+    # 曲げモーメントは j 端を基準にして計算することで符号を含めて一貫性を保つ
+    s = length_m - x_m
+    Mz = -f_j[5] - f_j[1] * s - qy * s * s / 2.0
+    My = -f_j[4] - f_j[2] * s - qz * s * s / 2.0
+    return np.array([N, Vy, Vz, T, My, Mz], dtype=float)
+
+
+def _max_normal_stress(
+    section: Section,
+    f_i: np.ndarray,
+    f_j: np.ndarray,
+    q_local: np.ndarray,
+    length_m: float,
+) -> float:
+    """要素内の最大法線応力 [Pa] を返す。"""
+    A = section.area_m2
+    Zy = section.effective_section_modulus_y_m3()
+    Zz = section.effective_section_modulus_z_m3()
+
+    candidates = {0.0, length_m}
+    qx, qy, qz, _tx = q_local
+    if abs(qy) > 1.0e-18:
+        x_crit = length_m + f_j[1] / qy
+        if 0.0 < x_crit < length_m:
+            candidates.add(x_crit)
+    if abs(qz) > 1.0e-18:
+        x_crit = length_m + f_j[2] / qz
+        if 0.0 < x_crit < length_m:
+            candidates.add(x_crit)
+
+    sigma_max = 0.0
+    for x_m in candidates:
+        forces = _internal_forces_at(x_m, length_m, f_i, f_j, q_local)
+        N = forces[0]
+        My = forces[4]
+        Mz = forces[5]
+        if section.shape == "circular":
+            sigma = abs(N) / A + np.sqrt(My * My + Mz * Mz) / Zz
+        else:
+            sigma = abs(N) / A + abs(My) / Zy + abs(Mz) / Zz
+        if sigma > sigma_max:
+            sigma_max = sigma
+    return float(sigma_max)
+
+
+def _scaled_min_eigenvalue(K_ff: np.ndarray) -> float:
+    """D^{-1/2} K_ff D^{-1/2} の最小固有値を返す（対角成分が正の場合）。"""
+    diag = np.diag(K_ff)
+    if np.any(diag <= 0.0):
+        raise np.linalg.LinAlgError("剛性マトリクスの対角成分にゼロまたは負値があります。拘束が不足しています。")
+    D_inv_sqrt = np.diag(1.0 / np.sqrt(diag))
+    K_scaled = D_inv_sqrt @ K_ff @ D_inv_sqrt
+    eigenvalues = np.linalg.eigvalsh(K_scaled)
+    return float(np.min(eigenvalues))
+
+
+def _backward_error(K_ff: np.ndarray, u_f: np.ndarray, f_f: np.ndarray) -> float:
+    """縮約系の相対後退誤差を返す。
+
+    仕様 1.7 の定義:
+        ||K u - f||_∞ / (||K||_∞ ||u||_∞ + ||f||_∞)
+    """
+    norm_K_ff = float(np.linalg.norm(K_ff, ord=np.inf))
+    norm_u_f = float(np.linalg.norm(u_f, ord=np.inf))
+    norm_f_f = float(np.linalg.norm(f_f, ord=np.inf))
+    denom = norm_K_ff * norm_u_f + norm_f_f
+    if denom == 0.0:
+        return 0.0
+    return float(np.linalg.norm(K_ff @ u_f - f_f, ord=np.inf) / denom)
+
+
+_RESIDUAL_TOLERANCE = 1.0e-12
+
+
+def solve_frame(model: FrameModel) -> AnalysisResult:
+    """直接剛性法で1D空間梁モデルを解く。"""
+    n_nodes = len(model.nodes)
+    ndof = n_nodes * 6
+    K = np.zeros((ndof, ndof), dtype=float)
+    F = np.zeros(ndof, dtype=float)
+
+    node_index = model.node_index()
+    coords = {n.id: n.coordinates() for n in model.nodes}
+
+    elem_data: dict[str, dict] = {}
+    for elem in model.elements:
+        xi = coords[elem.node_i_id]
+        xj = coords[elem.node_j_id]
+        dx = xj - xi
+        length_m = float(np.linalg.norm(dx))
+        if length_m < 1.0e-12:
+            raise ValueError(f"要素 {elem.id} の長さがゼロです")
+
+        e_x = dx / length_m
+        lambda_mat = _rotation_matrix(e_x, elem.roll_rad)
+        T = _transformation_matrix(lambda_mat)
+        k_loc = _local_stiffness(elem, length_m)
+        k_glob = T.T @ k_loc @ T
+        dofs = _element_dofs(elem, node_index)
+        K[np.ix_(dofs, dofs)] += k_glob
+
+        elem_data[elem.id] = {
+            "elem": elem,
+            "length_m": length_m,
+            "e_x": e_x,
+            "lambda": lambda_mat,
+            "T": T,
+            "k_loc": k_loc,
+            "dofs": dofs,
+        }
+
+    # 節点荷重
+    for nl in model.nodal_loads:
+        dofs = _node_dofs(node_index[nl.node_id])
+        F[dofs] += nl.vector()
+
+    # 分布荷重 → 等価節点荷重
+    q_locals: dict[str, np.ndarray] = {}
+    for dl in model.distributed_loads:
+        data = elem_data[dl.element_id]
+        length_m = data["length_m"]
+        lambda_mat = data["lambda"]
+        T = data["T"]
+        dofs = data["dofs"]
+
+        q_vec = dl.vector()
+        if dl.coordinate_system == "global":
+            q_local = np.zeros(4, dtype=float)
+            q_local[:3] = lambda_mat @ q_vec[:3]
+            q_local[3] = q_vec[3]
+        else:
+            q_local = q_vec.copy()
+        q_locals[dl.element_id] = q_local
+
+        f_eq_loc = _equivalent_nodal_load_local(length_m, q_local)
+        F[dofs] += T.T @ f_eq_loc
+
+    # 境界条件
+    fixed = np.zeros(ndof, dtype=bool)
+    for bc in model.boundary_conditions:
+        base = node_index[bc.node_id] * 6
+        for i, is_fixed in enumerate(bc.fixed_dofs()):
+            if is_fixed:
+                fixed[base + i] = True
+
+    free = ~fixed
+    if not np.any(free):
+        raise ValueError("拘束されていない自由度がありません")
+
+    K_ff = K[np.ix_(free, free)]
+    F_f = F[free]
+
+    min_eig = _scaled_min_eigenvalue(K_ff)
+    if min_eig < 1.0e-13:
+        raise np.linalg.LinAlgError("縮約剛性マトリクスが特異です。拘束不足またはメカニズムが存在します。")
+
+    try:
+        u_f = np.linalg.solve(K_ff, F_f)
+    except np.linalg.LinAlgError as exc:
+        raise np.linalg.LinAlgError("縮約剛性マトリクスの求解に失敗しました。拘束不足の可能性があります。") from exc
+
+    residual = _backward_error(K_ff, u_f, F_f)
+    if residual >= _RESIDUAL_TOLERANCE:
+        raise RuntimeError(
+            f"線形方程式の後退誤差が許容値を超えました: residual={residual:.6e} >= {_RESIDUAL_TOLERANCE:.0e}"
+        )
+
+    condition_number = float(np.linalg.cond(K_ff, 2))
+
+    u = np.zeros(ndof, dtype=float)
+    u[free] = u_f
+
+    # 反力 R = K u - F_nodal - F_eq
+    R = K @ u - F
+
+    # 要素断面力・応力
+    element_forces: dict[str, ElementEndForces] = {}
+    element_max_stress_pa: dict[str, float] = {}
+    for elem in model.elements:
+        data = elem_data[elem.id]
+        T = data["T"]
+        k_loc = data["k_loc"]
+        dofs = data["dofs"]
+        length_m = data["length_m"]
+
+        u_e = u[dofs]
+        u_loc = T @ u_e
+
+        f_eq_loc = np.zeros(12, dtype=float)
+        q_local = np.zeros(4, dtype=float)
+        for dl in model.distributed_loads:
+            if dl.element_id == elem.id:
+                q_local += q_locals[dl.element_id]
+                f_eq_loc += _equivalent_nodal_load_local(length_m, q_locals[dl.element_id])
+
+        f_end_loc = k_loc @ u_loc - f_eq_loc
+        node_i = f_end_loc[:6].tolist()
+        node_j = f_end_loc[6:].tolist()
+        element_forces[elem.id] = ElementEndForces(node_i=node_i, node_j=node_j)
+        element_max_stress_pa[elem.id] = _max_normal_stress(
+            elem.section, f_end_loc[:6], f_end_loc[6:], q_local, length_m
+        )
+
+    displacements = {}
+    reactions = {}
+    for node in model.nodes:
+        base = node_index[node.id] * 6
+        displacements[node.id] = u[base : base + 6].tolist()
+        reactions[node.id] = R[base : base + 6].tolist()
+
+    return AnalysisResult(
+        displacements=displacements,
+        reactions=reactions,
+        element_forces=element_forces,
+        element_max_stress_pa=element_max_stress_pa,
+        residual=residual,
+        condition_number=condition_number,
+        global_stiffness=K.tolist(),
+    )

@@ -2,9 +2,10 @@ name: Hardware CI (Phase1)
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, 'feat/**']
   pull_request:
     branches: [main, develop]
+  workflow_dispatch:
 
 jobs:
   config-tests:
@@ -24,8 +25,26 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Run ruff
+        run: ruff check .
+
       - name: Run pytest
-        run: pytest -q
+        run: pytest -v
+
+      - name: Run CAE benchmark
+        run: |
+          python -m cae.benchmark --output-md artifacts/benchmark_report.md --output-json artifacts/benchmark_report.json
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-reports
+          path: artifacts/
+
+      - name: Write benchmark summary
+        if: always()
+        run: cat artifacts/benchmark_report.md >> $GITHUB_STEP_SUMMARY
 
       - name: Validate YAML schemas
         run: |
