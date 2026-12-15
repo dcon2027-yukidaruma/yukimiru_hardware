@@ -151,6 +151,79 @@ def test_beam_with_end_releases_and_center_support() -> None:
     assert abs(float(result.element_forces["BC"].node_j[4])) < ATOL * max(1.0, P * L / 4.0)
 
 
+def test_inclined_beam_both_ends_released_solvable() -> None:
+    """45°傾斜部材を両端ピン（My/Mz 解放、軸回りは固定、軸方向は片側ローラー）で解けること。"""
+    sec = _rect_section()
+    mat = _steel()
+    L = 2.0
+    theta = math.radians(45.0)
+    nodes = [
+        _node("i", np.array([0.0, 0.0, 0.0])),
+        _node("j", np.array([L * math.cos(theta), 0.0, L * math.sin(theta)])),
+    ]
+    elements = [
+        BeamElement(
+            id="beam",
+            node_i_id="i",
+            node_j_id="j",
+            material=mat,
+            section=sec,
+            release_start_my=True,
+            release_start_mz=True,
+            release_end_my=True,
+            release_end_mz=True,
+        )
+    ]
+    # 両端をピン支持（並進拘束、軸回り・面外回転拘束）し、
+    # j 端の軸方向を自由（ローラー）にして過剰拘束を避ける。
+    # My/Mz 解放により曲げ回転はゼロ剛性となるが、自動固定で安定化する。
+    bcs = [
+        BoundaryCondition(node_id="i", ux=True, uy=True, uz=True, rx=True, rz=True),
+        BoundaryCondition(node_id="j", uy=True, uz=True, rx=True, rz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="j", fy_n=-1000.0)]})
+    result = solve_frame(loaded)
+    react_sum_y = sum(result.reactions[n.id][1] for n in nodes)
+    assert abs(react_sum_y - 1000.0) < ATOL * max(1.0, 1000.0)
+
+
+def test_moment_at_fully_released_node_raises() -> None:
+    """全接続要素が My,Mz 解放されている節点にモーメントが載ると例外となる。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("a", np.array([0.0, 0.0, 0.0])),
+        _node("b", np.array([2.0, 0.0, 0.0])),
+        _node("c", np.array([4.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(
+            id="AB",
+            node_i_id="a",
+            node_j_id="b",
+            material=mat,
+            section=sec,
+            release_end_my=True,
+            release_end_mz=True,
+        ),
+        BeamElement(
+            id="BC",
+            node_i_id="b",
+            node_j_id="c",
+            material=mat,
+            section=sec,
+            release_start_my=True,
+            release_start_mz=True,
+        ),
+    ]
+    bcs = [_clamped_bc("a"), _pinned_bc("c")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="b", mz_nm=1000.0)]})
+    with pytest.raises((np.linalg.LinAlgError, ValueError)):
+        solve_frame(loaded)
+
+
 # ---------------------------------------------------------------------------
 # 斜面荷重変換
 # ---------------------------------------------------------------------------

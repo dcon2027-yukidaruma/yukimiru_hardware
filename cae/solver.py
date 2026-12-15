@@ -8,10 +8,19 @@ from .models import (
     BeamElement,
     ElementEndForces,
     FrameModel,
+    NodalLoad,
     Section,
 )
 
 _VERTICAL_TOLERANCE = 1.0e-6
+
+
+class SingularStiffnessError(np.linalg.LinAlgError):
+    """拘束不足またはメカニズムにより剛性マトリクスが特異となった場合の例外。"""
+
+
+class UnconstrainedRotationError(SingularStiffnessError):
+    """回転剛性がゼロの方向に外力モーメントが作用している場合の例外。"""
 
 
 def _node_dofs(node_idx: int) -> list[int]:
@@ -282,11 +291,88 @@ def _max_normal_stress(
     return float(sigma_max)
 
 
+def _auto_fix_unconstrained_rotations(
+    K: np.ndarray,
+    fixed: np.ndarray,
+    model: FrameModel,
+    node_index: dict[str, int],
+) -> np.ndarray:
+    """節点ごとの 3x3 回転剛性ブロックを調べ、ゼロの方向を固定する。
+
+    ゼロ剛性方向に外力モーメントが作用している場合は UnconstrainedRotationError を送出する。
+    現状の座標系では一般方向の拘束を直接課せないため、ゼロ方向を含む当該節点の
+    自由回転自由度をすべて固定する（通常のピン解放では曲げ回転が消失する方向のみ
+    ゼロとなる）。
+    """
+    fixed = fixed.copy()
+    # 各節点の外力モーメントを集計
+    nodal_moments: dict[str, np.ndarray] = {n.id: np.zeros(3, dtype=float) for n in model.nodes}
+    for nl in model.nodal_loads:
+        nodal_moments[nl.node_id] += np.array([nl.mx_nm, nl.my_nm, nl.mz_nm], dtype=float)
+
+    for node in model.nodes:
+        base = node_index[node.id] * 6
+        rot_dofs = [base + 3, base + 4, base + 5]
+        free_rot = [d for d in rot_dofs if not fixed[d]]
+        if not free_rot:
+            continue
+
+        K_rot = K[np.ix_(free_rot, free_rot)]
+        if K_rot.size == 0:
+            continue
+
+        scale = max(1.0, float(np.max(np.abs(K_rot))))
+        tol = 1.0e-12 * scale
+        eigenvalues, eigenvectors = np.linalg.eigh(K_rot)
+
+        zero_directions: list[np.ndarray] = []
+        for i, ev in enumerate(eigenvalues):
+            if ev < tol:
+                zero_directions.append(eigenvectors[:, i])
+
+        if not zero_directions:
+            continue
+
+        moment = nodal_moments[node.id]
+        for v in zero_directions:
+            full_v = np.zeros(3, dtype=float)
+            for idx, dof in enumerate(free_rot):
+                full_v[dof - (base + 3)] = float(v[idx])
+            projection = float(np.dot(full_v, moment))
+            if abs(projection) > 1.0e-12 * max(1.0, float(np.linalg.norm(moment))):
+                raise UnconstrainedRotationError(
+                    f"節点 {node.id} の回転剛性がゼロの方向に外力モーメントが作用しています。"
+                )
+
+        # ゼロ剛性方向を含むように、当該節点の自由回転自由度のうち主要な軸を固定する。
+        # 自由回転数とゼロ空間の次元が等しい場合はすべて固定して確実にメカニズムを除去する。
+        free_rot_indices = [dof - (base + 3) for dof in free_rot]
+        if len(zero_directions) >= len(free_rot_indices):
+            for dof in free_rot:
+                fixed[dof] = True
+            continue
+
+        # 各座標軸がゼロ空間にどれだけ寄与するか集計し、寄与の大きい軸から固定する
+        scores = np.zeros(3, dtype=float)
+        for v in zero_directions:
+            full_v = np.zeros(3, dtype=float)
+            for idx, dof in enumerate(free_rot):
+                full_v[dof - (base + 3)] = float(v[idx])
+            scores += np.abs(full_v)
+
+        n_fix = len(zero_directions)
+        axes_to_fix = sorted(free_rot_indices, key=lambda i: scores[i], reverse=True)[:n_fix]
+        for axis_idx in axes_to_fix:
+            fixed[base + 3 + axis_idx] = True
+
+    return fixed
+
+
 def _scaled_min_eigenvalue(K_ff: np.ndarray) -> float:
     """D^{-1/2} K_ff D^{-1/2} の最小固有値を返す（対角成分が正の場合）。"""
     diag = np.diag(K_ff)
     if np.any(diag <= 0.0):
-        raise np.linalg.LinAlgError("剛性マトリクスの対角成分にゼロまたは負値があります。拘束が不足しています。")
+        raise SingularStiffnessError("剛性マトリクスの対角成分にゼロまたは負値があります。拘束が不足しています。")
     D_inv_sqrt = np.diag(1.0 / np.sqrt(diag))
     K_scaled = D_inv_sqrt @ K_ff @ D_inv_sqrt
     eigenvalues = np.linalg.eigvalsh(K_scaled)
@@ -409,14 +495,9 @@ def solve_frame(model: FrameModel) -> AnalysisResult:
             if is_fixed:
                 fixed[base + i] = True
 
-    # 剛性が全く寄与しない回転自由度（端解放など）を自動的に固定する。
-    # これにより、意図的なピン接合による特異 diagonal を回避する。
-    diag_K = np.diag(K)
-    for node in model.nodes:
-        base = node_index[node.id] * 6
-        for i in (3, 4, 5):  # rx, ry, rz
-            if not fixed[base + i] and abs(diag_K[base + i]) < 1.0e-18:
-                fixed[base + i] = True
+    # 端解放などにより回転剛性がゼロとなった方向を自動的に固定する。
+    # 対角成分のゼロではなく、節点の 3x3 回転ブロックの固有値で判定する。
+    fixed = _auto_fix_unconstrained_rotations(K, fixed, model, node_index)
 
     free = ~fixed
     if not np.any(free):
@@ -427,12 +508,12 @@ def solve_frame(model: FrameModel) -> AnalysisResult:
 
     min_eig = _scaled_min_eigenvalue(K_ff)
     if min_eig < 1.0e-13:
-        raise np.linalg.LinAlgError("縮約剛性マトリクスが特異です。拘束不足またはメカニズムが存在します。")
+        raise SingularStiffnessError("縮約剛性マトリクスが特異です。拘束不足またはメカニズムが存在します。")
 
     try:
         u_f = np.linalg.solve(K_ff, F_f)
     except np.linalg.LinAlgError as exc:
-        raise np.linalg.LinAlgError("縮約剛性マトリクスの求解に失敗しました。拘束不足の可能性があります。") from exc
+        raise SingularStiffnessError("縮約剛性マトリクスの求解に失敗しました。拘束不足の可能性があります。") from exc
 
     residual = _backward_error(K_ff, u_f, F_f)
     if residual >= _RESIDUAL_TOLERANCE:
