@@ -465,35 +465,38 @@ def test_rectangular_shear_check() -> None:
 
 
 def test_clamp_slip_check() -> None:
-    """左右対称の2柱ラーメン。水平荷重で接合部にせん断が生じ、滑り照査を検証。"""
+    """接合節点の部材端部力合力が、節点に作用する外力と釣り合うことを検証。"""
     sec = _rect_section()
     mat = _steel()
     nodes = [
-        _node("L0", np.array([0.0, 0.0, 0.0])),
-        _node("L1", np.array([0.0, 0.0, 2.0])),
-        _node("R1", np.array([3.0, 0.0, 2.0])),
-        _node("R0", np.array([3.0, 0.0, 0.0])),
+        _node("base", np.array([0.0, 0.0, 0.0])),
+        _node("joint", np.array([0.0, 0.0, 2.0])),
+        _node("tip", np.array([1.0, 0.0, 2.0])),
     ]
     elements = [
-        BeamElement(id="colL", node_i_id="L0", node_j_id="L1", material=mat, section=sec),
-        BeamElement(id="beam", node_i_id="L1", node_j_id="R1", material=mat, section=sec),
-        BeamElement(id="colR", node_i_id="R1", node_j_id="R0", material=mat, section=sec),
+        BeamElement(id="col", node_i_id="base", node_j_id="joint", material=mat, section=sec),
+        BeamElement(id="beam", node_i_id="joint", node_j_id="tip", material=mat, section=sec),
     ]
-    bcs = [_clamped_bc("L0"), _clamped_bc("R0")]
+    bcs = [_clamped_bc("base"), _clamped_bc("tip")]
     model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
-    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="L1", fx_n=5000.0)]})
+    P = 1000.0
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="joint", fx_n=P)]})
     result = solve_frame(loaded)
 
-    slip_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=1.0e6))
-    max_demand = max(r.demand for r in slip_results)
+    # 接合部に作用する部材端部力の合力は、節点外力と釣り合う（大きさ P）
+    slip_results = check_clamp_slip(loaded, result, JointAllowables(allowable_slip_force_n=1.0e6))
+    joint_result = next(r for r in slip_results if r.target_id == "joint")
+    assert abs(joint_result.demand - P) < ATOL * max(1.0, P)
 
     # 安全率 > 1
-    pass_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=max_demand * 1.2))
-    assert all(r.passed for r in pass_results)
+    pass_result = check_clamp_slip(loaded, result, JointAllowables(allowable_slip_force_n=P * 1.2))[0]
+    assert pass_result.passed
+    assert abs(pass_result.safety_factor - 1.2) < RTOL
 
     # 安全率 < 1
-    fail_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=max_demand * 0.8))
-    assert any(not r.passed for r in fail_results)
+    fail_result = check_clamp_slip(loaded, result, JointAllowables(allowable_slip_force_n=P * 0.8))[0]
+    assert not fail_result.passed
+    assert abs(fail_result.safety_factor - 0.8) < RTOL
 
 
 def test_end_release_preserves_mechanism_detection() -> None:
@@ -634,15 +637,34 @@ def _simply_supported_global_stability_model() -> tuple[FrameModel, AnalysisResu
 def test_global_stability_check() -> None:
     """対称単純支持梁の反力から滑動・転倒・引き抜き照査を検証（SF > 1）。"""
     loaded, result = _simply_supported_global_stability_model()
+    L = 4.0
+    P = 1000.0
     allowables = FoundationAllowables(friction_coefficient=0.5, anchor_pullout_force_n=1.0e6)
     stability = check_global_stability(loaded, result, allowables)
-    for r in stability:
-        assert r.passed
+
+    sliding = next(r for r in stability if r.mode == "horizontal_sliding")
+    assert sliding.passed
+    assert sliding.demand == 0.0
+    assert sliding.safety_factor == float("inf")
+
+    overturning = next(r for r in stability if r.mode == "overturning")
+    assert overturning.passed
+    # 中央荷重 P の転倒モーメント = P * L/2、右支点反力による安定モーメント = (P/2) * L
+    assert abs(overturning.demand - P * L / 2.0) < ATOL * max(1.0, P * L)
+    assert abs(overturning.capacity - P * L / 2.0) < ATOL * max(1.0, P * L)
+    assert abs(overturning.safety_factor - 1.0) < RTOL
+
+    for pullout in (r for r in stability if r.mode == "anchor_pullout"):
+        assert pullout.passed
+        # 下向き荷重では引き抜き力は生じない
+        assert pullout.demand == 0.0
+        assert pullout.safety_factor == float("inf")
 
 
 def test_global_stability_check_fail() -> None:
     """許容値を作用値より低く設定し、滑動・引き抜きの不合格を検証（SF < 1）。"""
     L = 4.0
+    P = 1000.0
     sec = _rect_section()
     mat = _steel()
     nodes = [
@@ -659,21 +681,28 @@ def test_global_stability_check_fail() -> None:
         BoundaryCondition(node_id="right", uy=True, uz=True),
     ]
     model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
-    loaded = model.model_copy(
-        update={"nodal_loads": [NodalLoad(node_id="center", fx_n=-1000.0, fz_n=-1000.0)]}
-    )
-    result = solve_frame(loaded)
 
-    # 摩擦係数を小さくして水平滑動を不合格にする
+    # 水平荷重 + 下向き鉛直荷重で滑動を不合格にする
+    loaded_slide = model.model_copy(
+        update={"nodal_loads": [NodalLoad(node_id="center", fx_n=-P, fz_n=-P)]}
+    )
+    result_slide = solve_frame(loaded_slide)
     allowables = FoundationAllowables(friction_coefficient=0.1, anchor_pullout_force_n=1.0e6)
-    stability = check_global_stability(loaded, result, allowables)
+    stability = check_global_stability(loaded_slide, result_slide, allowables)
     sliding = next(r for r in stability if r.mode == "horizontal_sliding")
     assert not sliding.passed
     assert sliding.safety_factor < 1.0
+    # 手計算: μ * P / H = 0.1 * 1000 / 1000 = 0.1
+    assert abs(sliding.safety_factor - 0.1) < RTOL
 
-    # アンカー許容引き抜き力を極端に小さくして引き抜き不合格にする
+    # 上向き鉛直荷重で引き抜きを不合格にする
+    loaded_pull = model.model_copy(
+        update={"nodal_loads": [NodalLoad(node_id="center", fz_n=P)]}
+    )
+    result_pull = solve_frame(loaded_pull)
     allowables2 = FoundationAllowables(friction_coefficient=0.5, anchor_pullout_force_n=1.0e-6)
-    stability2 = check_global_stability(loaded, result, allowables2)
-    pullout = next(r for r in stability2 if r.mode == "anchor_pullout")
-    assert not pullout.passed
-    assert pullout.safety_factor < 1.0
+    stability2 = check_global_stability(loaded_pull, result_pull, allowables2)
+    for pullout in (r for r in stability2 if r.mode == "anchor_pullout"):
+        assert not pullout.passed
+        assert pullout.safety_factor < 1.0
+        assert abs(pullout.demand - P / 2.0) < ATOL * max(1.0, P)
