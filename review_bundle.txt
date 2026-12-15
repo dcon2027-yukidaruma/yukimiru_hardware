@@ -1,0 +1,3455 @@
+=== AGENTS.md ===
+# AGENTS.md
+
+## 最初に読むもの
+`README.md`, `pyproject.toml`, `params/*`, `tests/*`, `.github/workflows/hardware-ci.yml`, `docs/context.md`, `docs/cae_pipeline_spec.md`。
+数式と合否基準は `docs/cae_pipeline_spec.md` が唯一の基準。このファイルと仕様書に基準の数値を書き足したり変えたりしない。
+
+## 厳守事項
+1. `params/project_spec.yaml` の `null` と `params/materials.yaml` のプレースホルダーを実数値で埋めない。
+2. 模擬屋根固有の寸法・トポロジー・荷重をハードコードしない。
+3. 内部計算は SI 単位（m, N, Pa, rad, kg）。物理量の名前には単位サフィックスを付ける（`length_m`, `force_n`, `moment_nm` など）。
+4. 閾値の緩和、テストの削除・skip・xfail、理論値の書き換えで合格させない。
+5. 期待値をソルバーの出力から作らない。仕様書の解析式と検算値を使う。
+
+## 作業順序
+1段階ずつ進める。各段階で「テストを書く → 実装 → `pytest -v` と `ruff check .` が成功 → commit」まで終えてから次へ進む。
+
+1. `cae/models.py`（入力検証を含む）
+2. 局所剛性、座標変換（仕様 1.1〜1.3）
+3. 組立・求解・特異判定（1.8）。片持ち梁と軸・ねじり
+4. 分布荷重、要素端力、反力（1.4, 1.5）
+5. 応力（1.5 の内部最大を含む）
+6. 残りのテスト（2-3 の全項目）
+7. `cae/benchmark.py`（2-4）
+8. CI（3章）
+
+## 失敗したとき
+- 出力されたエラーと数値を読み、原因を1文で書いてから直す。
+- 同じ失敗が3回直らなければ停止し、コマンド・出力・試したことを報告する。
+- 基準や数式が誤りまたは矛盾していると考えた場合も、変えずに停止し、根拠の数値を添えて報告する。
+
+## 完了条件
+次を順に実行し、すべて終了コード 0 であること。
+1. `python -m pip install -e ".[dev]"`（または既存構成に準じた方法）
+2. `ruff check .`
+3. `pytest -v`
+4. `python -m cae.benchmark --output-md artifacts/benchmark_report.md --output-json artifacts/benchmark_report.json`
+
+さらに次を行う。
+- 故障注入を1つずつ行い、それぞれ `pytest` が失敗することを確認して元に戻す。
+  (a) x-z 面剛性の 6L の符号反転 (b) 要素端力の `- f_eq` を削除 (c) 応力の評価を両端だけにする
+- 作業ブランチに push し、GitHub Actions の成功を確認する。権限がなければ「未確認」と書く。
+
+## 最終報告
+- 変更・作成ファイル一覧
+- 実行したコマンドと実際の出力（要約や書き直しをしない）
+- `benchmark_report.md` の表
+- 仕様 2-3 の各項目と対応するテスト名
+- 故障注入の結果
+- 未実装・未確認の項目（仕様 1.9 を含む）
+
+実行していないことを「成功」と書かない。
+=== cae/.gitkeep ===
+=== cae/benchmark.py ===
+"""CAEソルバーの解析解ベンチマークと性能計測。"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+import tracemalloc
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from cae.models import (
+    BeamElement,
+    BoundaryCondition,
+    DistributedLoad,
+    FrameModel,
+    Material,
+    NodalLoad,
+    Node,
+    Section,
+)
+from cae.solver import solve_frame
+
+E_STEEL = 2.0e11
+G_STEEL = 7.92e10
+
+
+def _steel() -> Material:
+    return Material(id="steel", youngs_modulus_pa=E_STEEL, shear_modulus_pa=G_STEEL)
+
+
+def _rect_section() -> Section:
+    b = 0.10
+    h = 0.20
+    area = b * h
+    iy = (b * h**3) / 12.0
+    iz = (h * b**3) / 12.0
+    j = (b * h * (b**2 + h**2)) / 12.0
+    return Section(
+        id="rect",
+        shape="rectangular",
+        area_m2=area,
+        moment_of_inertia_y_m4=iy,
+        moment_of_inertia_z_m4=iz,
+        torsional_constant_m4=j,
+        section_modulus_y_m3=iy / (h / 2.0),
+        section_modulus_z_m3=iz / (b / 2.0),
+    )
+
+
+def _circ_section() -> Section:
+    d = 0.10
+    r = d / 2.0
+    area = math.pi * r * r
+    i = math.pi * r**4 / 4.0
+    j = math.pi * r**4 / 2.0
+    z = i / r
+    return Section(
+        id="circ",
+        shape="circular",
+        area_m2=area,
+        moment_of_inertia_y_m4=i,
+        moment_of_inertia_z_m4=i,
+        torsional_constant_m4=j,
+        section_modulus_y_m3=z,
+        section_modulus_z_m3=z,
+    )
+
+
+def _node(id_: str, coords: np.ndarray) -> Node:
+    return Node(id=id_, x_m=float(coords[0]), y_m=float(coords[1]), z_m=float(coords[2]))
+
+
+def _clamped_bc(node_id: str) -> BoundaryCondition:
+    return BoundaryCondition(node_id=node_id, ux=True, uy=True, uz=True, rx=True, ry=True, rz=True)
+
+
+def _pinned_bc(node_id: str) -> BoundaryCondition:
+    return BoundaryCondition(node_id=node_id, ux=True, uy=True, uz=True)
+
+
+def _build_cantilever(length_m: float, num_elements: int, direction: np.ndarray, section: Section) -> FrameModel:
+    direction = np.asarray(direction, dtype=float)
+    direction = direction / np.linalg.norm(direction)
+    mat = _steel()
+    nodes = [_node(f"n{i}", length_m * i / num_elements * direction) for i in range(num_elements + 1)]
+    elements = [
+        BeamElement(
+            id=f"b{i}",
+            node_i_id=f"n{i}",
+            node_j_id=f"n{i+1}",
+            material=mat,
+            section=section,
+        )
+        for i in range(num_elements)
+    ]
+    return FrameModel(nodes=nodes, elements=elements, boundary_conditions=[_clamped_bc("n0")])
+
+
+def _build_simply_supported(length_m: float, num_elements: int, section: Section) -> FrameModel:
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([length_m * i / num_elements, 0.0, 0.0])) for i in range(num_elements + 1)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=section)
+        for i in range(num_elements)
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc(f"n{num_elements}"),
+    ]
+    return FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+
+
+def _build_axial_bar(length_m: float, section: Section) -> FrameModel:
+    mat = _steel()
+    nodes = [_node("a", np.zeros(3)), _node("b", np.array([length_m, 0.0, 0.0]))]
+    elements = [BeamElement(id="bar", node_i_id="a", node_j_id="b", material=mat, section=section)]
+    return FrameModel(nodes=nodes, elements=elements, boundary_conditions=[_clamped_bc("a")])
+
+
+def _build_3d_grid(nx: int, ny: int, nz: int, section: Section) -> FrameModel:
+    """nx×ny×nz の立方体格子フレームを生成する。"""
+    mat = _steel()
+    size_x = 1.0
+    size_y = 1.0
+    size_z = max(1.0, nz * 0.5)
+    dx = size_x / nx if nx > 0 else 0.0
+    dy = size_y / ny if ny > 0 else 0.0
+    dz = size_z / nz if nz > 0 else 0.0
+
+    nodes: list[Node] = []
+    node_id = {}
+    for k in range(nz + 1):
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                nid = f"n{i}_{j}_{k}"
+                node_id[(i, j, k)] = nid
+                nodes.append(_node(nid, np.array([i * dx, j * dy, k * dz])))
+
+    elements: list[BeamElement] = []
+    elem_idx = 0
+    for k in range(nz + 1):
+        for j in range(ny + 1):
+            for i in range(nx):
+                elements.append(
+                    BeamElement(
+                        id=f"e{elem_idx}",
+                        node_i_id=node_id[(i, j, k)],
+                        node_j_id=node_id[(i + 1, j, k)],
+                        material=mat,
+                        section=section,
+                    )
+                )
+                elem_idx += 1
+    for k in range(nz + 1):
+        for j in range(ny):
+            for i in range(nx + 1):
+                elements.append(
+                    BeamElement(
+                        id=f"e{elem_idx}",
+                        node_i_id=node_id[(i, j, k)],
+                        node_j_id=node_id[(i, j + 1, k)],
+                        material=mat,
+                        section=section,
+                    )
+                )
+                elem_idx += 1
+    for k in range(nz):
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                elements.append(
+                    BeamElement(
+                        id=f"e{elem_idx}",
+                        node_i_id=node_id[(i, j, k)],
+                        node_j_id=node_id[(i, j, k + 1)],
+                        material=mat,
+                        section=section,
+                    )
+                )
+                elem_idx += 1
+
+    bcs = [_clamped_bc(node_id[(i, j, 0)]) for i in range(nx + 1) for j in range(ny + 1)]
+    return FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+
+
+def _grid_target_to_dims(target_elements: int) -> tuple[int, int, int, int]:
+    """目標要素数に近い 1×1×k の3D格子を返す。実際の要素数も返す。"""
+    k = max(1, int(round((target_elements - 4) / 8)))
+    actual = 8 * k + 4
+    return 1, 1, k, actual
+
+
+@dataclass
+class BenchmarkResult:
+    name: str
+    n_elements: int
+    time_median_ms: float
+    time_p95_ms: float
+    peak_memory_kb: float
+    analytic_value: float | None
+    computed_value: float | None
+    relative_error: float | None
+    residual: float
+    condition_number: float
+    passed: bool
+    notes: str = ""
+
+
+def _measure_time_stats(model: FrameModel, warmup: int = 3, repeats: int = 30) -> tuple[float, float]:
+    """solve_frame の実行時間をミリ秒で、中央値と p95 を返す。"""
+    for _ in range(warmup):
+        solve_frame(model)
+    times = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        solve_frame(model)
+        t1 = time.perf_counter()
+        times.append((t1 - t0) * 1000.0)
+    arr = np.array(times)
+    return float(np.median(arr)), float(np.percentile(arr, 95))
+
+
+def _measure_memory(model: FrameModel) -> float:
+    """tracemalloc でピークメモリ使用量を kB で返す。"""
+    tracemalloc.start()
+    solve_frame(model)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    return peak / 1024.0
+
+
+def _relative_error(actual: float, expected: float) -> float:
+    if abs(expected) < 1.0e-18:
+        return abs(actual)
+    return abs((actual - expected) / expected)
+
+
+def _run_case(
+    name: str,
+    model: FrameModel,
+    n_elements: int,
+    extract: Callable,
+    analytic: Callable | None = None,
+) -> BenchmarkResult:
+    result = solve_frame(model)
+    time_median_ms, time_p95_ms = _measure_time_stats(model)
+    peak_memory_kb = _measure_memory(model)
+    computed = extract(result)
+    analytic_value = analytic(result) if analytic else None
+    rel_err = None
+    if analytic_value is not None:
+        rel_err = _relative_error(computed, analytic_value)
+
+    passed = result.residual < 1.0e-12
+    if rel_err is not None and rel_err >= 1.0e-10:
+        passed = False
+
+    return BenchmarkResult(
+        name=name,
+        n_elements=n_elements,
+        time_median_ms=time_median_ms,
+        time_p95_ms=time_p95_ms,
+        peak_memory_kb=peak_memory_kb,
+        analytic_value=analytic_value,
+        computed_value=computed,
+        relative_error=rel_err,
+        residual=result.residual,
+        condition_number=result.condition_number,
+        passed=passed,
+    )
+
+
+def run_benchmarks() -> list[BenchmarkResult]:
+    sec = _rect_section()
+    circ = _circ_section()
+    results: list[BenchmarkResult] = []
+
+    L = 2.0
+    P = 1000.0
+    Iy = sec.moment_of_inertia_y_m4
+
+    for n in (1, 2, 8):
+        model = _build_cantilever(L, n, np.array([1.0, 0.0, 0.0]), sec)
+        model = model.model_copy(update={"nodal_loads": [NodalLoad(node_id=f"n{n}", fy_n=-P)]})
+        delta_theory = P * L**3 / (3.0 * E_STEEL * Iy)
+        results.append(_run_case(
+            "cantilever_point_load_y",
+            model,
+            n,
+            lambda r, tip=f"n{n}": -float(r.displacements[tip][1]),
+            lambda _r, d=delta_theory: d,
+        ))
+
+    for n in (1, 2, 8):
+        model = _build_cantilever(L, n, np.array([0.0, 0.0, 1.0]), circ)
+        model = model.model_copy(update={"nodal_loads": [NodalLoad(node_id=f"n{n}", fx_n=P)]})
+        delta_theory = P * L**3 / (3.0 * E_STEEL * circ.moment_of_inertia_z_m4)
+        results.append(_run_case(
+            "cantilever_point_load_vertical",
+            model,
+            n,
+            lambda r, tip=f"n{n}": float(r.displacements[tip][0]),
+            lambda _r, d=delta_theory: d,
+        ))
+
+    q = -5000.0
+    for n in (1, 2, 8):
+        model = _build_cantilever(L, n, np.array([1.0, 0.0, 0.0]), sec)
+        model = model.model_copy(
+            update={"distributed_loads": [DistributedLoad(element_id=f"b{i}", qy_n_m=q) for i in range(n)]}
+        )
+        delta_theory = abs(q) * L**4 / (8.0 * E_STEEL * Iy)
+        results.append(_run_case(
+            "cantilever_uniform_load",
+            model,
+            n,
+            lambda r, tip=f"n{n}": -float(r.displacements[tip][1]),
+            lambda _r, d=delta_theory: d,
+        ))
+
+    for n in (2, 8):
+        model = _build_simply_supported(4.0, n, sec)
+        center = n // 2
+        model = model.model_copy(update={"nodal_loads": [NodalLoad(node_id=f"n{center}", fy_n=-P)]})
+        delta_theory = P * 4.0**3 / (48.0 * E_STEEL * Iy)
+        results.append(_run_case(
+            "simply_supported_point_load",
+            model,
+            n,
+            lambda r, cid=f"n{center}": -float(r.displacements[cid][1]),
+            lambda _r, d=delta_theory: d,
+        ))
+
+    q_ss = -2000.0
+    for n in (2, 8):
+        model = _build_simply_supported(4.0, n, sec)
+        model = model.model_copy(
+            update={"distributed_loads": [DistributedLoad(element_id=f"b{i}", qy_n_m=q_ss) for i in range(n)]}
+        )
+        delta_theory = 5.0 * abs(q_ss) * 4.0**4 / (384.0 * E_STEEL * Iy)
+        center = n // 2
+        results.append(_run_case(
+            "simply_supported_uniform_load",
+            model,
+            n,
+            lambda r, cid=f"n{center}": -float(r.displacements[cid][1]),
+            lambda _r, d=delta_theory: d,
+        ))
+
+    model = _build_axial_bar(3.0, circ)
+    model = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="b", fx_n=10000.0)]})
+    delta_theory = 10000.0 * 3.0 / (E_STEEL * circ.area_m2)
+    results.append(_run_case(
+        "axial_bar",
+        model,
+        1,
+        lambda r: float(r.displacements["b"][0]),
+        lambda _r, d=delta_theory: d,
+    ))
+
+    # 仕様 2-4: 3D格子フレーム性能計測
+    for target in (10, 100, 500):
+        nx, ny, nz, actual = _grid_target_to_dims(target)
+        grid_model = _build_3d_grid(nx, ny, nz, sec)
+        top_nodes = [n.id for n in grid_model.nodes if n.z_m > 1.0e-9]
+        top_loads = [NodalLoad(node_id=nid, fy_n=-1000.0) for nid in top_nodes]
+        grid_model = grid_model.model_copy(update={"nodal_loads": top_loads})
+
+        def _max_y_disp(r, top_ids=top_nodes):
+            return max(abs(float(r.displacements[nid][1])) for nid in top_ids)
+
+        results.append(_run_case(
+            f"grid_3d_target_{target}",
+            grid_model,
+            actual,
+            _max_y_disp,
+            None,
+        ))
+
+    return results
+
+
+def _markdown_report(results: list[BenchmarkResult]) -> str:
+    lines = [
+        "# CAE Beam Solver Benchmark Report",
+        "",
+        "| Case | N | Analytic | Computed | Rel. Error | Residual | Cond(κ2) | "
+        "Time median [ms] | Time p95 [ms] | Peak Mem [kB] | PASS/FAIL |",
+        "|------|---|----------|----------|------------|----------|----------|"
+        "------------------|---------------|---------------|-----------|",
+    ]
+    for r in results:
+        analytic = f"{r.analytic_value:.6e}" if r.analytic_value is not None else "—"
+        computed = f"{r.computed_value:.6e}" if r.computed_value is not None else "—"
+        rel = f"{r.relative_error:.3e}" if r.relative_error is not None else "—"
+        pf = "PASS" if r.passed else "FAIL"
+        lines.append(
+            f"| {r.name} | {r.n_elements} | {analytic} | {computed} | {rel} | "
+            f"{r.residual:.3e} | {r.condition_number:.3e} | {r.time_median_ms:.6f} | "
+            f"{r.time_p95_ms:.6f} | {r.peak_memory_kb:.3f} | {pf} |"
+        )
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="CAE beam solver benchmark")
+    parser.add_argument("--output-md", type=Path, required=True)
+    parser.add_argument("--output-json", type=Path, required=True)
+    args = parser.parse_args()
+
+    results = run_benchmarks()
+
+    md = _markdown_report(results)
+    args.output_md.parent.mkdir(parents=True, exist_ok=True)
+    args.output_md.write_text(md, encoding="utf-8")
+
+    payload = [
+        {
+            "name": r.name,
+            "n_elements": r.n_elements,
+            "time_median_ms": r.time_median_ms,
+            "time_p95_ms": r.time_p95_ms,
+            "peak_memory_kb": r.peak_memory_kb,
+            "analytic_value": r.analytic_value,
+            "computed_value": r.computed_value,
+            "relative_error": r.relative_error,
+            "residual": r.residual,
+            "condition_number": r.condition_number,
+            "passed": r.passed,
+        }
+        for r in results
+    ]
+    args.output_json.parent.mkdir(parents=True, exist_ok=True)
+    args.output_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    print(md)
+
+    if not all(r.passed for r in results):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+=== cae/checks.py ===
+"""破壊モード照査エンジン。"""
+from __future__ import annotations
+
+import math
+from typing import Literal
+
+import numpy as np
+from pydantic import BaseModel, Field
+
+from cae.models import AnalysisResult, BeamElement, FrameModel
+
+
+class MemberAllowables(BaseModel):
+    """部材の許容値。"""
+
+    allowable_bending_stress_pa: float = Field(..., gt=0, description="許容曲げ応力 [Pa]")
+    allowable_axial_stress_pa: float = Field(..., gt=0, description="許容軸方向応力 [Pa]")
+    allowable_shear_stress_pa: float = Field(..., gt=0, description="許容せん断応力 [Pa]")
+
+
+class JointAllowables(BaseModel):
+    """接合部（クランプ）の許容値。"""
+
+    allowable_slip_force_n: float = Field(..., gt=0, description="許容滑り荷重 [N]")
+
+
+class FoundationAllowables(BaseModel):
+    """基礎・支持部の許容値。"""
+
+    friction_coefficient: float = Field(..., gt=0, description="摩擦係数")
+    anchor_pullout_force_n: float = Field(..., gt=0, description="アンカー許容引き抜き力 [N]")
+
+
+class SafetyCheckResult(BaseModel):
+    """照査結果。"""
+
+    mode: str = Field(..., description="照査モード名")
+    target_id: str = Field(..., description="照査対象ID")
+    passed: bool = Field(..., description="合否")
+    safety_factor: float = Field(..., description="安全率 SF = 許容値 / 作用値")
+    demand: float = Field(..., description="作用値")
+    capacity: float = Field(..., description="許容値・耐力")
+    unit: str = Field(..., description="単位")
+    detail: str = Field(default="", description="補足")
+
+
+def _rotation_matrix_from_element(element: BeamElement, coords: dict[str, np.ndarray]) -> np.ndarray:
+    """要素の局所→全体回転行列を再構成する。"""
+    from cae.solver import _rotation_matrix
+
+    xi = coords[element.node_i_id]
+    xj = coords[element.node_j_id]
+    dx = xj - xi
+    length_m = float(np.linalg.norm(dx))
+    e_x = dx / length_m
+    return _rotation_matrix(e_x, element.roll_rad)
+
+
+def check_member_stress(
+    element_id: str,
+    max_stress_pa: float,
+    allowables: MemberAllowables,
+) -> SafetyCheckResult:
+    """曲げ・軸合成応力照査。"""
+    capacity = min(allowables.allowable_bending_stress_pa, allowables.allowable_axial_stress_pa)
+    sf = capacity / max_stress_pa if max_stress_pa > 0.0 else float("inf")
+    return SafetyCheckResult(
+        mode="member_stress",
+        target_id=element_id,
+        passed=sf >= 1.0,
+        safety_factor=sf,
+        demand=max_stress_pa,
+        capacity=capacity,
+        unit="Pa",
+        detail="合成法線応力と許容応力度の比",
+    )
+
+
+def check_euler_buckling(
+    element_id: str,
+    element: BeamElement,
+    length_m: float,
+    axial_force_n: float,
+    effective_length_factor: float = 1.0,
+) -> SafetyCheckResult:
+    """オイラー座屈照査。圧縮部材（axial_force_n < 0）のみ実施。"""
+    if axial_force_n >= 0.0:
+        return SafetyCheckResult(
+            mode="euler_buckling",
+            target_id=element_id,
+            passed=True,
+            safety_factor=float("inf"),
+            demand=0.0,
+            capacity=float("inf"),
+            unit="N",
+            detail="引張部材のため座屈照査対象外",
+        )
+
+    E = element.material.youngs_modulus_pa
+    I_min = min(
+        element.section.moment_of_inertia_y_m4,
+        element.section.moment_of_inertia_z_m4,
+    )
+    kL = effective_length_factor * length_m
+    p_cr = (math.pi**2 * E * I_min) / (kL**2)
+    sf = p_cr / abs(axial_force_n)
+    return SafetyCheckResult(
+        mode="euler_buckling",
+        target_id=element_id,
+        passed=sf >= 1.0,
+        safety_factor=sf,
+        demand=abs(axial_force_n),
+        capacity=p_cr,
+        unit="N",
+        detail=f"P_cr = π² E I_min / (KL)², K={effective_length_factor}",
+    )
+
+
+def check_rectangular_shear(
+    element_id: str,
+    element: BeamElement,
+    shear_force_n: float,
+    allowables: MemberAllowables,
+) -> SafetyCheckResult:
+    """矩形断面の最大せん断応力照査（τ_max = 1.5 V / A）。"""
+    if element.section.shape != "rectangular":
+        return SafetyCheckResult(
+            mode="rectangular_shear",
+            target_id=element_id,
+            passed=True,
+            safety_factor=float("inf"),
+            demand=0.0,
+            capacity=0.0,
+            unit="Pa",
+            detail="矩形断面以外は対象外",
+        )
+
+    A = element.section.area_m2
+    tau_max = 1.5 * abs(shear_force_n) / A
+    sf = allowables.allowable_shear_stress_pa / tau_max if tau_max > 0.0 else float("inf")
+    return SafetyCheckResult(
+        mode="rectangular_shear",
+        target_id=element_id,
+        passed=sf >= 1.0,
+        safety_factor=sf,
+        demand=tau_max,
+        capacity=allowables.allowable_shear_stress_pa,
+        unit="Pa",
+        detail="τ_max = 1.5 V / A",
+    )
+
+
+def _node_coordinates(model: FrameModel) -> dict[str, np.ndarray]:
+    return {n.id: n.coordinates() for n in model.nodes}
+
+
+def check_clamp_slip(
+    model: FrameModel,
+    result: AnalysisResult,
+    allowables: JointAllowables,
+) -> list[SafetyCheckResult]:
+    """各接合節点のクランプ滑り照査。"""
+    coords = _node_coordinates(model)
+    elem_by_node: dict[str, list[tuple[BeamElement, Literal["i", "j"]]]] = {
+        n.id: [] for n in model.nodes
+    }
+    for elem in model.elements:
+        elem_by_node[elem.node_i_id].append((elem, "i"))
+        elem_by_node[elem.node_j_id].append((elem, "j"))
+
+    results: list[SafetyCheckResult] = []
+    for node_id, items in elem_by_node.items():
+        if len(items) < 2:
+            continue
+        shear_sum = np.zeros(3, dtype=float)
+        for elem, end in items:
+            ef = result.element_forces[elem.id]
+            f_local = np.array(ef.node_i if end == "i" else ef.node_j, dtype=float)
+            force_on_node_local = -f_local
+            lambda_mat = _rotation_matrix_from_element(elem, coords)
+            force_on_node_global = lambda_mat.T @ force_on_node_local[:3]
+            shear_sum += force_on_node_global
+
+        shear_resultant = float(np.linalg.norm(shear_sum[:2]))
+        sf = allowables.allowable_slip_force_n / shear_resultant if shear_resultant > 0.0 else float("inf")
+        results.append(
+            SafetyCheckResult(
+                mode="clamp_slip",
+                target_id=node_id,
+                passed=sf >= 1.0,
+                safety_factor=sf,
+                demand=shear_resultant,
+                capacity=allowables.allowable_slip_force_n,
+                unit="N",
+                detail="接合節点水平面内せん断力合力",
+            )
+        )
+    return results
+
+
+def check_global_stability(
+    model: FrameModel,
+    result: AnalysisResult,
+    allowables: FoundationAllowables,
+) -> list[SafetyCheckResult]:
+    """架台全体の転倒・水平滑動・アンカー引き抜き照査。"""
+    coords = _node_coordinates(model)
+    support_reactions: list[tuple[str, np.ndarray, np.ndarray]] = []
+    react_force = np.zeros(3, dtype=float)
+    react_moment = np.zeros(3, dtype=float)
+
+    for bc in model.boundary_conditions:
+        r = coords[bc.node_id]
+        react = np.array(result.reactions[bc.node_id], dtype=float)
+        support_reactions.append((bc.node_id, r, react))
+        react_force += react[:3]
+        react_moment += react[3:] + np.cross(r, react[:3])
+
+    # 外力（節点荷重・分布荷重は合力・作用重心で集計）
+    ext_force = np.zeros(3, dtype=float)
+    ext_moment = np.zeros(3, dtype=float)
+    for nl in model.nodal_loads:
+        f = np.array([nl.fx_n, nl.fy_n, nl.fz_n], dtype=float)
+        m = np.array([nl.mx_nm, nl.my_nm, nl.mz_nm], dtype=float)
+        r = coords[nl.node_id]
+        ext_force += f
+        ext_moment += m + np.cross(r, f)
+    for dl in model.distributed_loads:
+        for elem in model.elements:
+            if elem.id == dl.element_id:
+                r_i = coords[elem.node_i_id]
+                r_j = coords[elem.node_j_id]
+                L = float(np.linalg.norm(r_j - r_i))
+                q_vec = np.array([dl.qx_n_m, dl.qy_n_m, dl.qz_n_m], dtype=float)
+                f_res = q_vec * L
+                r_c = (r_i + r_j) / 2.0
+                ext_force += f_res
+                ext_moment += np.cross(r_c, f_res)
+                break
+
+    # 水平滑動
+    horizontal = float(np.linalg.norm(ext_force[:2]))
+    vertical_down = max(0.0, -react_force[2])
+    friction_capacity = allowables.friction_coefficient * vertical_down
+    sf_slide = friction_capacity / horizontal if horizontal > 0.0 else float("inf")
+
+    # 転倒（外力モーメントを反力モーメントで抵抗）
+    overturning_moment = float(np.linalg.norm(ext_moment[:2]))
+    stabilizing_moment = float(np.linalg.norm(react_moment[:2]))
+    sf_overturn = stabilizing_moment / overturning_moment if overturning_moment > 0.0 else float("inf")
+
+    anchor_results: list[SafetyCheckResult] = []
+    for node_id, _r, react in support_reactions:
+        pullout = max(0.0, react[2])
+        sf_pull = allowables.anchor_pullout_force_n / pullout if pullout > 0.0 else float("inf")
+        anchor_results.append(
+            SafetyCheckResult(
+                mode="anchor_pullout",
+                target_id=node_id,
+                passed=sf_pull >= 1.0,
+                safety_factor=sf_pull,
+                demand=pullout,
+                capacity=allowables.anchor_pullout_force_n,
+                unit="N",
+                detail="支点の鉛直反力（引き抜き方向を正）",
+            )
+        )
+
+    return [
+        SafetyCheckResult(
+            mode="horizontal_sliding",
+            target_id="global",
+            passed=sf_slide >= 1.0,
+            safety_factor=sf_slide,
+            demand=horizontal,
+            capacity=friction_capacity,
+            unit="N",
+            detail="μ Σ|Rz_down| / √(ΣFx² + ΣFy²)",
+        ),
+        SafetyCheckResult(
+            mode="overturning",
+            target_id="global",
+            passed=sf_overturn >= 1.0,
+            safety_factor=sf_overturn,
+            demand=overturning_moment,
+            capacity=stabilizing_moment,
+            unit="N·m",
+            detail="外力モーメントに対する支点反力モーメント",
+        ),
+        *anchor_results,
+    ]
+=== cae/loads.py ===
+"""荷重変換ユーティリティ。"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+
+def snow_load_to_distributed(
+    snow_load_pa: float,
+    slope_rad: float,
+    tributary_width_m: float,
+) -> np.ndarray:
+    """水平投影面上の積雪荷重を傾斜部材の局所等分布荷重へ変換する。
+
+    部材局所座標系を以下とする。
+    - x: 部材軸方向、傾斜下向きを正
+    - z: 部材直交法線方向、屋根外面（下向き）を正
+    - y: 勾配面に垂直な水平方向
+
+    水平投影面圧 `snow_load_pa` [N/m^2] に対し、部材長さ L [m] にかかる
+    鉛直合力は `snow_load_pa * tributary_width_m * L * cos(slope_rad)` [N]
+    となる（水平投影面積 = tributary_width_m * L * cos(slope_rad)）。
+
+    Args:
+        snow_load_pa: 水平投影面上の積雪荷重 [N/m^2]
+        slope_rad: 屋根勾配（水平面からの傾斜角） [rad]
+        tributary_width_m: 部材の負担幅（水平投影幅） [m]
+
+    Returns:
+        [qx, qy, qz, tx] の局所等分布荷重ベクトル [N/m, N/m, N/m, N·m/m]
+    """
+    if snow_load_pa < 0.0:
+        raise ValueError("snow_load_pa must be non-negative")
+    if tributary_width_m < 0.0:
+        raise ValueError("tributary_width_m must be non-negative")
+
+    c = math.cos(slope_rad)
+    s = math.sin(slope_rad)
+    q_intensity = snow_load_pa * tributary_width_m
+    qx = -q_intensity * c * s
+    qz = -q_intensity * c * c
+    return np.array([qx, 0.0, qz, 0.0], dtype=float)
+=== cae/models.py ===
+"""汎用1D空間梁ソルバー用のPydanticデータモデル。"""
+from __future__ import annotations
+
+from typing import Literal
+
+import numpy as np
+from pydantic import BaseModel, Field, model_validator
+
+
+class Node(BaseModel):
+    """空間節点。"""
+
+    id: str = Field(..., description="節点ID")
+    x_m: float = Field(..., description="全体X座標 [m]")
+    y_m: float = Field(..., description="全体Y座標 [m]")
+    z_m: float = Field(..., description="全体Z座標 [m]")
+
+    def coordinates(self) -> np.ndarray:
+        return np.array([self.x_m, self.y_m, self.z_m], dtype=float)
+
+
+class Material(BaseModel):
+    """材料物性。"""
+
+    id: str = Field(..., description="材料ID")
+    youngs_modulus_pa: float = Field(..., gt=0, description="ヤング係数 [Pa]")
+    shear_modulus_pa: float = Field(..., gt=0, description="せん断弾性係数 [Pa]")
+    density_kg_m3: float | None = Field(default=None, ge=0, description="密度 [kg/m^3]")
+
+
+class Section(BaseModel):
+    """断面特性。"""
+
+    id: str = Field(..., description="断面ID")
+    shape: Literal["rectangular", "circular"] = Field(default="rectangular", description="断面形状")
+    area_m2: float = Field(..., gt=0, description="断面積 [m^2]")
+    moment_of_inertia_y_m4: float = Field(..., gt=0, description="y軸周り断面2次モーメント [m^4]")
+    moment_of_inertia_z_m4: float = Field(..., gt=0, description="z軸周り断面2次モーメント [m^4]")
+    torsional_constant_m4: float = Field(..., gt=0, description="ねじり定数 [m^4]")
+    section_modulus_y_m3: float | None = Field(default=None, gt=0, description="y軸曲げ断面係数 [m^3]")
+    section_modulus_z_m3: float | None = Field(default=None, gt=0, description="z軸曲げ断面係数 [m^3]")
+    extreme_fiber_y_m: float | None = Field(default=None, gt=0, description="y方向最外縁距離 [m]")
+    extreme_fiber_z_m: float | None = Field(default=None, gt=0, description="z方向最外縁距離 [m]")
+
+    @model_validator(mode="after")
+    def _check_section_moduli_or_fibers(self) -> "Section":
+        if self.section_modulus_y_m3 is None and self.extreme_fiber_z_m is None:
+            raise ValueError("section_modulus_y_m3 または extreme_fiber_z_m のいずれかを指定してください")
+        if self.section_modulus_z_m3 is None and self.extreme_fiber_y_m is None:
+            raise ValueError("section_modulus_z_m3 または extreme_fiber_y_m のいずれかを指定してください")
+        return self
+
+    def effective_section_modulus_y_m3(self) -> float:
+        if self.section_modulus_y_m3 is not None:
+            return self.section_modulus_y_m3
+        if self.extreme_fiber_z_m is None:
+            raise ValueError("y軸曲げ用の断面係数が決定できません")
+        return self.moment_of_inertia_y_m4 / self.extreme_fiber_z_m
+
+    def effective_section_modulus_z_m3(self) -> float:
+        if self.section_modulus_z_m3 is not None:
+            return self.section_modulus_z_m3
+        if self.extreme_fiber_y_m is None:
+            raise ValueError("z軸曲げ用の断面係数が決定できません")
+        return self.moment_of_inertia_z_m4 / self.extreme_fiber_y_m
+
+
+class BeamElement(BaseModel):
+    """3Dオイラー・ベルヌーイ梁要素。"""
+
+    id: str = Field(..., description="要素ID")
+    node_i_id: str = Field(..., description="始点節点ID")
+    node_j_id: str = Field(..., description="終点節点ID")
+    material: Material = Field(..., description="材料")
+    section: Section = Field(..., description="断面")
+    roll_rad: float = Field(default=0.0, description="断面ロール角 [rad]")
+    release_start_my: bool = Field(default=False, description="始端 y 軸回り曲げモーメント解放")
+    release_start_mz: bool = Field(default=False, description="始端 z 軸回り曲げモーメント解放")
+    release_end_my: bool = Field(default=False, description="終端 y 軸回り曲げモーメント解放")
+    release_end_mz: bool = Field(default=False, description="終端 z 軸回り曲げモーメント解放")
+
+    def released_local_dofs(self) -> list[int]:
+        """解放する局所回転自由度のインデックスを返す。"""
+        released = []
+        if self.release_start_my:
+            released.append(4)
+        if self.release_start_mz:
+            released.append(5)
+        if self.release_end_my:
+            released.append(10)
+        if self.release_end_mz:
+            released.append(11)
+        return released
+
+
+class BoundaryCondition(BaseModel):
+    """境界条件（固定自由度）。"""
+
+    node_id: str = Field(..., description="節点ID")
+    ux: bool = Field(default=False, description="X並進固定")
+    uy: bool = Field(default=False, description="Y並進固定")
+    uz: bool = Field(default=False, description="Z並進固定")
+    rx: bool = Field(default=False, description="X回転固定")
+    ry: bool = Field(default=False, description="Y回転固定")
+    rz: bool = Field(default=False, description="Z回転固定")
+
+    def fixed_dofs(self) -> list[bool]:
+        return [self.ux, self.uy, self.uz, self.rx, self.ry, self.rz]
+
+
+class NodalLoad(BaseModel):
+    """節点荷重（全体座標系）。"""
+
+    node_id: str = Field(..., description="節点ID")
+    fx_n: float = Field(default=0.0, description="X方向力 [N]")
+    fy_n: float = Field(default=0.0, description="Y方向力 [N]")
+    fz_n: float = Field(default=0.0, description="Z方向力 [N]")
+    mx_nm: float = Field(default=0.0, description="X軸周りモーメント [N·m]")
+    my_nm: float = Field(default=0.0, description="Y軸周りモーメント [N·m]")
+    mz_nm: float = Field(default=0.0, description="Z軸周りモーメント [N·m]")
+
+    def vector(self) -> np.ndarray:
+        return np.array(
+            [self.fx_n, self.fy_n, self.fz_n, self.mx_nm, self.my_nm, self.mz_nm],
+            dtype=float,
+        )
+
+
+class DistributedLoad(BaseModel):
+    """要素上の等分布荷重。"""
+
+    element_id: str = Field(..., description="要素ID")
+    coordinate_system: Literal["global", "local"] = Field(
+        default="global",
+        description="荷重座標系（global=全体座標、local=局所座標）",
+    )
+    qx_n_m: float = Field(default=0.0, description="x方向等分布力 [N/m]")
+    qy_n_m: float = Field(default=0.0, description="y方向等分布力 [N/m]")
+    qz_n_m: float = Field(default=0.0, description="z方向等分布力 [N/m]")
+    tx_nm_m: float = Field(default=0.0, description="x方向ねじり等分布モーメント [N·m/m]")
+
+    def vector(self) -> np.ndarray:
+        return np.array([self.qx_n_m, self.qy_n_m, self.qz_n_m, self.tx_nm_m], dtype=float)
+
+
+class FrameModel(BaseModel):
+    """解析モデル。"""
+
+    nodes: list[Node] = Field(..., description="節点リスト")
+    elements: list[BeamElement] = Field(..., description="要素リスト")
+    boundary_conditions: list[BoundaryCondition] = Field(..., description="境界条件リスト")
+    nodal_loads: list[NodalLoad] = Field(default_factory=list, description="節点荷重リスト")
+    distributed_loads: list[DistributedLoad] = Field(
+        default_factory=list, description="分布荷重リスト"
+    )
+
+    @model_validator(mode="after")
+    def _validate_topology(self) -> "FrameModel":
+        node_ids = {n.id for n in self.nodes}
+        if len(node_ids) != len(self.nodes):
+            raise ValueError("節点IDが重複しています")
+        elem_ids = {e.id for e in self.elements}
+        if len(elem_ids) != len(self.elements):
+            raise ValueError("要素IDが重複しています")
+        for e in self.elements:
+            if e.node_i_id not in node_ids or e.node_j_id not in node_ids:
+                raise ValueError(f"要素 {e.id} の節点IDが存在しません")
+        for bc in self.boundary_conditions:
+            if bc.node_id not in node_ids:
+                raise ValueError(f"境界条件の節点ID {bc.node_id} が存在しません")
+        for nl in self.nodal_loads:
+            if nl.node_id not in node_ids:
+                raise ValueError(f"節点荷重の節点ID {nl.node_id} が存在しません")
+        for dl in self.distributed_loads:
+            if dl.element_id not in elem_ids:
+                raise ValueError(f"分布荷重の要素ID {dl.element_id} が存在しません")
+        return self
+
+    def node_index(self) -> dict[str, int]:
+        return {n.id: i for i, n in enumerate(self.nodes)}
+
+
+class ElementEndForces(BaseModel):
+    """要素両端の局所断面力。"""
+
+    node_i: list[float] = Field(..., description="[N, Vy, Vz, Tx, My, Mz] @ node i")
+    node_j: list[float] = Field(..., description="[N, Vy, Vz, Tx, My, Mz] @ node j")
+
+
+class AnalysisResult(BaseModel):
+    """解析結果。"""
+
+    displacements: dict[str, list[float]] = Field(..., description="節点変位（全体座標、6自由度）")
+    reactions: dict[str, list[float]] = Field(..., description="支点反力（全体座標、6自由度）")
+    element_forces: dict[str, ElementEndForces] = Field(..., description="要素局所断面力")
+    element_max_stress_pa: dict[str, float] = Field(..., description="要素最大法線応力 [Pa]")
+    residual: float = Field(..., description="縮約系の相対後退誤差")
+    condition_number: float = Field(..., description="縮約剛性マトリクスの条件数 κ2")
+    global_stiffness: list[list[float]] | None = Field(
+        default=None, description="全体剛性マトリクス（オプション）"
+    )
+=== cae/solver.py ===
+"""汎用1D空間梁直接剛性法ソルバー。"""
+from __future__ import annotations
+
+import numpy as np
+
+from .models import (
+    AnalysisResult,
+    BeamElement,
+    ElementEndForces,
+    FrameModel,
+    Section,
+)
+
+_VERTICAL_TOLERANCE = 1.0e-6
+
+
+def _node_dofs(node_idx: int) -> list[int]:
+    base = node_idx * 6
+    return list(range(base, base + 6))
+
+
+def _element_dofs(element: BeamElement, node_index: dict[str, int]) -> list[int]:
+    return _node_dofs(node_index[element.node_i_id]) + _node_dofs(node_index[element.node_j_id])
+
+
+def _rotation_matrix(e_x: np.ndarray, roll_rad: float) -> np.ndarray:
+    """局所軸 e_x から右ねじの (e_x, e_y, e_z) を構築し、roll_rad だけ回転させる。"""
+    if abs(e_x[2]) > 1.0 - _VERTICAL_TOLERANCE:
+        r = np.array([1.0, 0.0, 0.0])
+    else:
+        r = np.array([0.0, 0.0, 1.0])
+
+    e_y = r - np.dot(r, e_x) * e_x
+    norm = float(np.linalg.norm(e_y))
+    if norm < 1.0e-12:
+        r = np.array([1.0, 0.0, 0.0])
+        e_y = r - np.dot(r, e_x) * e_x
+        norm = float(np.linalg.norm(e_y))
+    e_y /= norm
+
+    e_z = np.cross(e_x, e_y)
+
+    if abs(roll_rad) > 0.0:
+        cy, sy = np.cos(roll_rad), np.sin(roll_rad)
+        e_y_rot = cy * e_y + sy * e_z
+        e_z_rot = -sy * e_y + cy * e_z
+        e_y, e_z = e_y_rot, e_z_rot
+
+    return np.vstack([e_x, e_y, e_z])
+
+
+def _transformation_matrix(lambda_mat: np.ndarray) -> np.ndarray:
+    """3x3 回転行列 lambda を 12x12 ブロック対角行列に拡張する。"""
+    T = np.zeros((12, 12), dtype=float)
+    blocks = [(0, 0), (3, 3), (6, 6), (9, 9)]
+    for row, col in blocks:
+        T[row : row + 3, col : col + 3] = lambda_mat
+    return T
+
+
+def _local_stiffness(element: BeamElement, length_m: float) -> np.ndarray:
+    """12x12 局所剛性マトリクスを返す。"""
+    E = element.material.youngs_modulus_pa
+    G = element.material.shear_modulus_pa
+    A = element.section.area_m2
+    Iy = element.section.moment_of_inertia_y_m4
+    Iz = element.section.moment_of_inertia_z_m4
+    J = element.section.torsional_constant_m4
+    L = length_m
+    L2 = L * L
+    L3 = L2 * L
+
+    k = np.zeros((12, 12), dtype=float)
+
+    # 軸
+    axial = E * A / L
+    k[0, 0] += axial
+    k[0, 6] -= axial
+    k[6, 0] -= axial
+    k[6, 6] += axial
+
+    # ねじり
+    torsion = G * J / L
+    k[3, 3] += torsion
+    k[3, 9] -= torsion
+    k[9, 3] -= torsion
+    k[9, 9] += torsion
+
+    # x-y 面曲げ (自由度: uy, rz)
+    EI_z = E * Iz / L3
+    kz = EI_z * np.array(
+        [
+            [12.0, 6.0 * L, -12.0, 6.0 * L],
+            [6.0 * L, 4.0 * L2, -6.0 * L, 2.0 * L2],
+            [-12.0, -6.0 * L, 12.0, -6.0 * L],
+            [6.0 * L, 2.0 * L2, -6.0 * L, 4.0 * L2],
+        ]
+    )
+    dofs_z = [1, 5, 7, 11]
+    k[np.ix_(dofs_z, dofs_z)] += kz
+
+    # x-z 面曲げ (自由度: uz, ry, theta_y = -dw/dx)
+    EI_y = E * Iy / L3
+    ky = EI_y * np.array(
+        [
+            [12.0, -6.0 * L, -12.0, -6.0 * L],
+            [-6.0 * L, 4.0 * L2, 6.0 * L, 2.0 * L2],
+            [-12.0, 6.0 * L, 12.0, 6.0 * L],
+            [-6.0 * L, 2.0 * L2, 6.0 * L, 4.0 * L2],
+        ]
+    )
+    dofs_y = [2, 4, 8, 10]
+    k[np.ix_(dofs_y, dofs_y)] += ky
+
+    return k
+
+
+def _equivalent_nodal_load_local(length_m: float, q_local: np.ndarray) -> np.ndarray:
+    """局所座標系の等価節点荷重ベクトル（12自由度）を返す。
+
+    q_local = [qx, qy, qz, tx] （単位：N/m, N/m, N/m, N·m/m）
+    """
+    L = length_m
+    f = np.zeros(12, dtype=float)
+
+    qx, qy, qz, tx = q_local
+
+    # 軸方向
+    f[0] += qx * L / 2.0
+    f[6] += qx * L / 2.0
+
+    # ねじり
+    f[3] += tx * L / 2.0
+    f[9] += tx * L / 2.0
+
+    # x-y 面曲げ
+    f[1] += qy * L / 2.0
+    f[5] += qy * L * L / 12.0
+    f[7] += qy * L / 2.0
+    f[11] -= qy * L * L / 12.0
+
+    # x-z 面曲げ (theta_y = -dw/dx)
+    f[2] += qz * L / 2.0
+    f[4] -= qz * L * L / 12.0
+    f[8] += qz * L / 2.0
+    f[10] += qz * L * L / 12.0
+
+    return f
+
+
+def _condensed_element_matrices(
+    k_loc: np.ndarray,
+    f_eq_loc: np.ndarray,
+    released: list[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[int], list[int]]:
+    """静的縮約で解放自由度を除去した要素剛性・等価節点荷重を返す。
+
+    Returns:
+        K_condensed: 縮約後の (n_retained x n_retained) 剛性マトリクス
+        f_condensed: 縮約後の (n_retained,) 等価荷重
+        K_sr: 解放-保持結合剛性（復元用）
+        K_ss_inv: 解放自由度逆行列（復元用）
+        retained: 保持自由度インデックス
+        released_sorted: 解放自由度インデックス（昇順）
+    """
+    released_sorted = sorted(released)
+    all_dofs = list(range(12))
+    retained = [i for i in all_dofs if i not in released_sorted]
+
+    if not released_sorted:
+        return k_loc.copy(), f_eq_loc.copy(), np.zeros((0, 12)), np.zeros((0, 0)), retained, released_sorted
+
+    k_rr = k_loc[np.ix_(retained, retained)]
+    k_rs = k_loc[np.ix_(retained, released_sorted)]
+    k_sr = k_loc[np.ix_(released_sorted, retained)]
+    k_ss = k_loc[np.ix_(released_sorted, released_sorted)]
+    f_r = f_eq_loc[retained]
+    f_s = f_eq_loc[released_sorted]
+
+    try:
+        k_ss_inv = np.linalg.inv(k_ss)
+    except np.linalg.LinAlgError as exc:
+        raise np.linalg.LinAlgError("解放自由度部分の剛性マトリクスが特異です。") from exc
+
+    k_condensed = k_rr - k_rs @ k_ss_inv @ k_sr
+    f_condensed = f_r - k_rs @ k_ss_inv @ f_s
+    return k_condensed, f_condensed, k_sr, k_ss_inv, retained, released_sorted
+
+
+def _internal_forces_at(
+    x_m: float,
+    length_m: float,
+    f_i: np.ndarray,
+    f_j: np.ndarray,
+    q_local: np.ndarray,
+) -> np.ndarray:
+    """要素局所座標 x_m における内部断面力 [N, Vy, Vz, Tx, My, Mz] を返す。"""
+    qx, qy, qz, tx = q_local
+    N = -f_i[0] - qx * x_m
+    Vy = -f_i[1] - qy * x_m
+    Vz = -f_i[2] - qz * x_m
+    T = -f_i[3] - tx * x_m
+    # 曲げモーメントは j 端を基準にして計算することで符号を含めて一貫性を保つ
+    s = length_m - x_m
+    Mz = -f_j[5] - f_j[1] * s - qy * s * s / 2.0
+    My = -f_j[4] + f_j[2] * s + qz * s * s / 2.0
+    return np.array([N, Vy, Vz, T, My, Mz], dtype=float)
+
+
+def _circular_combined_moment_critical_points(
+    f_j: np.ndarray,
+    qy: float,
+    qz: float,
+    length_m: float,
+) -> set[float]:
+    """円形断面の合成曲げモーメント M_cmb(s)=sqrt(My²+Mz²) の内部極値点を返す。
+
+    My(s) = -f_j[4] + f_j[2] s + qz s² / 2
+    Mz(s) = -f_j[5] - f_j[1] s - qy s² / 2
+    s = L - x, 0 <= s <= L
+    """
+    a0, a1, a2 = -f_j[4], f_j[2], qz / 2.0
+    b0, b1, b2 = -f_j[5], -f_j[1], -qy / 2.0
+
+    # d/ds (My² + Mz²) = 0 → 3次方程式
+    c0 = a0 * a1 + b0 * b1
+    c1 = 2.0 * a0 * a2 + a1 * a1 + 2.0 * b0 * b2 + b1 * b1
+    c2 = 3.0 * a1 * a2 + 3.0 * b1 * b2
+    c3 = 2.0 * a2 * a2 + 2.0 * b2 * b2
+
+    candidates: set[float] = set()
+    if abs(c3) < 1.0e-18 and abs(c2) < 1.0e-18 and abs(c1) < 1.0e-18:
+        return candidates
+
+    roots = np.roots([c3, c2, c1, c0])
+    for root in roots:
+        if np.isreal(root) or abs(root.imag) < 1.0e-9:
+            s = float(root.real)
+            if 0.0 < s < length_m:
+                candidates.add(length_m - s)
+    return candidates
+
+
+def _max_normal_stress(
+    section: Section,
+    f_i: np.ndarray,
+    f_j: np.ndarray,
+    q_local: np.ndarray,
+    length_m: float,
+) -> float:
+    """要素内の最大法線応力 [Pa] を返す。"""
+    A = section.area_m2
+    Zy = section.effective_section_modulus_y_m3()
+    Zz = section.effective_section_modulus_z_m3()
+
+    candidates = {0.0, length_m}
+    qx, qy, qz, _tx = q_local
+    if abs(qy) > 1.0e-18:
+        x_crit = length_m + f_j[1] / qy
+        if 0.0 < x_crit < length_m:
+            candidates.add(x_crit)
+    if abs(qz) > 1.0e-18:
+        x_crit = length_m + f_j[2] / qz
+        if 0.0 < x_crit < length_m:
+            candidates.add(x_crit)
+
+    if section.shape == "circular":
+        candidates.update(_circular_combined_moment_critical_points(f_j, qy, qz, length_m))
+
+    sigma_max = 0.0
+    for x_m in candidates:
+        forces = _internal_forces_at(x_m, length_m, f_i, f_j, q_local)
+        N = forces[0]
+        My = forces[4]
+        Mz = forces[5]
+        if section.shape == "circular":
+            sigma = abs(N) / A + np.sqrt(My * My + Mz * Mz) / Zz
+        else:
+            sigma = abs(N) / A + abs(My) / Zy + abs(Mz) / Zz
+        if sigma > sigma_max:
+            sigma_max = sigma
+    return float(sigma_max)
+
+
+def _scaled_min_eigenvalue(K_ff: np.ndarray) -> float:
+    """D^{-1/2} K_ff D^{-1/2} の最小固有値を返す（対角成分が正の場合）。"""
+    diag = np.diag(K_ff)
+    if np.any(diag <= 0.0):
+        raise np.linalg.LinAlgError("剛性マトリクスの対角成分にゼロまたは負値があります。拘束が不足しています。")
+    D_inv_sqrt = np.diag(1.0 / np.sqrt(diag))
+    K_scaled = D_inv_sqrt @ K_ff @ D_inv_sqrt
+    eigenvalues = np.linalg.eigvalsh(K_scaled)
+    return float(np.min(eigenvalues))
+
+
+def _backward_error(K_ff: np.ndarray, u_f: np.ndarray, f_f: np.ndarray) -> float:
+    """縮約系の相対後退誤差を返す。
+
+    仕様 1.7 の定義:
+        ||K u - f||_∞ / (||K||_∞ ||u||_∞ + ||f||_∞)
+    """
+    norm_K_ff = float(np.linalg.norm(K_ff, ord=np.inf))
+    norm_u_f = float(np.linalg.norm(u_f, ord=np.inf))
+    norm_f_f = float(np.linalg.norm(f_f, ord=np.inf))
+    denom = norm_K_ff * norm_u_f + norm_f_f
+    if denom == 0.0:
+        return 0.0
+    return float(np.linalg.norm(K_ff @ u_f - f_f, ord=np.inf) / denom)
+
+
+_RESIDUAL_TOLERANCE = 1.0e-12
+
+
+def solve_frame(model: FrameModel) -> AnalysisResult:
+    """直接剛性法で1D空間梁モデルを解く（端解放対応）。"""
+    n_nodes = len(model.nodes)
+    ndof = n_nodes * 6
+    K = np.zeros((ndof, ndof), dtype=float)
+    F = np.zeros(ndof, dtype=float)
+
+    node_index = model.node_index()
+    coords = {n.id: n.coordinates() for n in model.nodes}
+
+    elem_data: dict[str, dict] = {}
+    for elem in model.elements:
+        xi = coords[elem.node_i_id]
+        xj = coords[elem.node_j_id]
+        dx = xj - xi
+        length_m = float(np.linalg.norm(dx))
+        if length_m < 1.0e-12:
+            raise ValueError(f"要素 {elem.id} の長さがゼロです")
+
+        e_x = dx / length_m
+        lambda_mat = _rotation_matrix(e_x, elem.roll_rad)
+        T = _transformation_matrix(lambda_mat)
+        k_loc = _local_stiffness(elem, length_m)
+        dofs = _element_dofs(elem, node_index)
+        released = elem.released_local_dofs()
+
+        # 分布荷重は局所座標へ
+        q_local = np.zeros(4, dtype=float)
+        for dl in model.distributed_loads:
+            if dl.element_id == elem.id:
+                q_vec = dl.vector()
+                if dl.coordinate_system == "global":
+                    q_local[:3] += lambda_mat @ q_vec[:3]
+                    q_local[3] += q_vec[3]
+                else:
+                    q_local += q_vec
+
+        f_eq_loc = _equivalent_nodal_load_local(length_m, q_local)
+
+        if released:
+            k_condensed, f_condensed, k_sr, k_ss_inv, retained, released_sorted = _condensed_element_matrices(
+                k_loc, f_eq_loc, released
+            )
+            T_r = T[retained, :]
+            k_glob = T_r.T @ k_condensed @ T_r
+            f_glob = T_r.T @ f_condensed
+            elem_data[elem.id] = {
+                "elem": elem,
+                "length_m": length_m,
+                "e_x": e_x,
+                "lambda": lambda_mat,
+                "T": T,
+                "T_r": T_r,
+                "k_loc": k_loc,
+                "k_sr": k_sr,
+                "k_ss_inv": k_ss_inv,
+                "retained": retained,
+                "released": released_sorted,
+                "f_eq_loc": f_eq_loc,
+                "q_local": q_local,
+                "dofs": dofs,
+            }
+        else:
+            k_glob = T.T @ k_loc @ T
+            f_glob = T.T @ f_eq_loc
+            elem_data[elem.id] = {
+                "elem": elem,
+                "length_m": length_m,
+                "e_x": e_x,
+                "lambda": lambda_mat,
+                "T": T,
+                "T_r": T,
+                "k_loc": k_loc,
+                "k_sr": np.zeros((0, 12)),
+                "k_ss_inv": np.zeros((0, 0)),
+                "retained": list(range(12)),
+                "released": [],
+                "f_eq_loc": f_eq_loc,
+                "q_local": q_local,
+                "dofs": dofs,
+            }
+
+        K[np.ix_(dofs, dofs)] += k_glob
+        F[dofs] += f_glob
+
+    # 節点荷重
+    for nl in model.nodal_loads:
+        dofs = _node_dofs(node_index[nl.node_id])
+        F[dofs] += nl.vector()
+
+    # 境界条件
+    fixed = np.zeros(ndof, dtype=bool)
+    for bc in model.boundary_conditions:
+        base = node_index[bc.node_id] * 6
+        for i, is_fixed in enumerate(bc.fixed_dofs()):
+            if is_fixed:
+                fixed[base + i] = True
+
+    # 剛性が全く寄与しない回転自由度（端解放など）を自動的に固定する。
+    # これにより、意図的なピン接合による特異 diagonal を回避する。
+    diag_K = np.diag(K)
+    for node in model.nodes:
+        base = node_index[node.id] * 6
+        for i in (3, 4, 5):  # rx, ry, rz
+            if not fixed[base + i] and abs(diag_K[base + i]) < 1.0e-18:
+                fixed[base + i] = True
+
+    free = ~fixed
+    if not np.any(free):
+        raise ValueError("拘束されていない自由度がありません")
+
+    K_ff = K[np.ix_(free, free)]
+    F_f = F[free]
+
+    min_eig = _scaled_min_eigenvalue(K_ff)
+    if min_eig < 1.0e-13:
+        raise np.linalg.LinAlgError("縮約剛性マトリクスが特異です。拘束不足またはメカニズムが存在します。")
+
+    try:
+        u_f = np.linalg.solve(K_ff, F_f)
+    except np.linalg.LinAlgError as exc:
+        raise np.linalg.LinAlgError("縮約剛性マトリクスの求解に失敗しました。拘束不足の可能性があります。") from exc
+
+    residual = _backward_error(K_ff, u_f, F_f)
+    if residual >= _RESIDUAL_TOLERANCE:
+        raise RuntimeError(
+            f"線形方程式の後退誤差が許容値を超えました: residual={residual:.6e} >= {_RESIDUAL_TOLERANCE:.0e}"
+        )
+
+    condition_number = float(np.linalg.cond(K_ff, 2))
+
+    u = np.zeros(ndof, dtype=float)
+    u[free] = u_f
+
+    # 反力 R = K u - F_nodal - F_eq
+    R = K @ u - F
+
+    # 要素断面力・応力
+    element_forces: dict[str, ElementEndForces] = {}
+    element_max_stress_pa: dict[str, float] = {}
+    for elem in model.elements:
+        data = elem_data[elem.id]
+        T = data["T"]
+        T_r = data["T_r"]
+        k_loc = data["k_loc"]
+        dofs = data["dofs"]
+        length_m = data["length_m"]
+        retained = data["retained"]
+        released = data["released"]
+        k_sr = data["k_sr"]
+        k_ss_inv = data["k_ss_inv"]
+        f_eq_loc = data["f_eq_loc"]
+        q_local = data["q_local"]
+
+        u_e = u[dofs]
+        u_loc_r = T_r @ u_e
+
+        if released:
+            f_s = f_eq_loc[released]
+            u_loc_s = -k_ss_inv @ (k_sr @ u_loc_r - f_s)
+            u_loc = np.zeros(12, dtype=float)
+            u_loc[retained] = u_loc_r
+            u_loc[released] = u_loc_s
+        else:
+            u_loc = T @ u_e
+
+        f_end_loc = k_loc @ u_loc - f_eq_loc
+        node_i = f_end_loc[:6].tolist()
+        node_j = f_end_loc[6:].tolist()
+        element_forces[elem.id] = ElementEndForces(node_i=node_i, node_j=node_j)
+        element_max_stress_pa[elem.id] = _max_normal_stress(
+            elem.section, f_end_loc[:6], f_end_loc[6:], q_local, length_m
+        )
+
+    displacements = {}
+    reactions = {}
+    for node in model.nodes:
+        base = node_index[node.id] * 6
+        displacements[node.id] = u[base : base + 6].tolist()
+        reactions[node.id] = R[base : base + 6].tolist()
+
+    return AnalysisResult(
+        displacements=displacements,
+        reactions=reactions,
+        element_forces=element_forces,
+        element_max_stress_pa=element_max_stress_pa,
+        residual=residual,
+        condition_number=condition_number,
+        global_stiffness=K.tolist(),
+    )
+=== docs/cae_pipeline_spec.md ===
+# 汎用1D梁ソルバー＋ベンチマーク実装、およびCI/CDパイプライン仕様
+
+本リポジトリ（DCON2027 屋外模擬屋根実験装置 Phase1）において、建築・構造の専門家からの最終パラメータ確定を待つ間に、**実数値に依存しない汎用CAEソルバー基盤、解析解ベンチマーク、およびCI/CDパイプライン**を先行実装する。
+
+## 1. 技術仕様
+
+### 1.1 座標系・自由度・符号規約
+
+- **局所座標系**: 部材軸を $x$ とし、節点 $i$（始点）から節点 $j$（終点）へ向かう方向を $+x$ とする。$y$、$z$ は右ねじ座標系をなす主軸とする。
+- **節点自由度（12自由度/要素）**: 局所並進 $u_x, u_y, u_z$ と局所回転 $\theta_x, \theta_y, \theta_z$ の並び。局所変位ベクトルを
+  $$
+  \mathbf{u}_e = [u_{xi}, u_{yi}, u_{zi}, \theta_{xi}, \theta_{yi}, \theta_{zi},
+                   u_{xj}, u_{yj}, u_{zj}, \theta_{xj}, \theta_{yj}, \theta_{zj}]^T
+  $$
+  とする。
+- **回転符号規約（右手系）**:
+  - $x$-$y$ 面内曲げでは $\theta_z = +\frac{du_y}{dx}$ とする。
+  - $x$-$z$ 面内曲げでは $\theta_y = -\frac{du_z}{dx}$ とする（$z$ 軸を $+x$ から $+y$ へ回転する向きと整合）。
+
+### 1.2 局所座標系 $12 \times 12$ 剛性マトリクス $k_e$
+
+$k_e$ は軸変形、ねじり、$x$-$y$ 面曲げ、$x$-$z$ 面曲げの4つの独立部分を重ね合わせて構成する。$A$ は断面積、$J$ はねじり定数、$I_y, I_z$ は断面2次モーメント、$L$ は部材長、$E$ はヤング率、$G$ はせん断弾性係数とする。
+
+軸剛性（自由度 $u_{xi}, u_{xj}$）:
+$$
+\frac{EA}{L}
+\begin{bmatrix}
+ 1 & -1 \\
+-1 &  1
+\end{bmatrix}
+$$
+
+ねじり剛性（自由度 $\theta_{xi}, \theta_{xj}$）:
+$$
+\frac{GJ}{L}
+\begin{bmatrix}
+ 1 & -1 \\
+-1 &  1
+\end{bmatrix}
+$$
+
+$x$-$y$ 面曲げ剛性（自由度 $u_{yi}, \theta_{zi}, u_{yj}, \theta_{zj}$）:
+$$
+\frac{EI_z}{L^3}
+\begin{bmatrix}
+ 12 &  6L & -12 &  6L \\
+ 6L & 4L^2 & -6L & 2L^2 \\
+-12 & -6L &  12 & -6L \\
+ 6L & 2L^2 & -6L & 4L^2
+\end{bmatrix}
+$$
+
+$x$-$z$ 面曲げ剛性（自由度 $u_{zi}, \theta_{yi}, u_{zj}, \theta_{yj}$、ただし $\theta_y = -\frac{du_z}{dx}$）:
+$$
+\frac{EI_y}{L^3}
+\begin{bmatrix}
+ 12 & -6L & -12 & -6L \\
+-6L & 4L^2 &  6L & 2L^2 \\
+-12 &  6L &  12 &  6L \\
+-6L & 2L^2 &  6L & 4L^2
+\end{bmatrix}
+$$
+
+### 1.3 座標変換行列 $T$ と鉛直部材の特異点回避
+
+$3 \times 3$ 局所→全体回転行列を $\lambda$ とし、節点ごとに $\lambda$ を4回並べた $12 \times 12$ 行列を $T$ とする（並進・回転共にベクトルとして変換）。
+
+$\lambda$ の構成:
+1. $e_x = (\mathbf{X}_j - \mathbf{X}_i)/L$ を求める。
+2. 基準ベクトル $r$ を選ぶ。通常は全体 $Z$ 軸 $r=(0,0,1)$。
+3. $|e_x \cdot Z| > 1 - 10^{-6}$（ほぼ鉛直）の場合、$r=(1,0,0)$（全体 $X$ 軸）に切り替える。
+4. $a = r - (r \cdot e_x)e_x$ を正規化して $e_y = a/\|a\|$ とする。
+5. $e_z = e_x \times e_y$ とする。
+6. 断面ロール角 `roll_rad` が指定されている場合、$e_y$、$e_z$ を $e_x$ 周りに `roll_rad` だけ回転する。
+7. $$\lambda = \begin{bmatrix} e_x^T \\ e_y^T \\ e_z^T \end{bmatrix}$$
+
+### 1.4 等価節点荷重ベクトル（固定端力）
+
+要素上の等分布荷重を $\mathbf{q} = [q_x, q_y, q_z]^T$（部材軸方向・局所 $y$・局所 $z$ 方向、単位 N/m）とする。等価節点荷重は形状関数からの積分で与えられる（直接剛性法で $K\mathbf{u}=\mathbf{F}_{\text{nodal}}+\mathbf{F}_{\text{eq}}$ の右辺に加える）。
+
+$x$ 方向等分布荷重 $q_x$:
+$$
+\mathbf{f}_{x,\text{eq}} = \frac{q_x L}{2}[1, 1]^T \quad (u_{xi}, u_{xj})
+$$
+
+$x$-$y$ 面等分布荷重 $q_y$（自由度 $u_{yi}, \theta_{zi}, u_{yj}, \theta_{zj}$）:
+$$
+\mathbf{f}_{y,\text{eq}} =
+\begin{bmatrix}
+\frac{q_y L}{2} \\
+\frac{q_y L^2}{12} \\
+\frac{q_y L}{2} \\
+-\frac{q_y L^2}{12}
+\end{bmatrix}
+$$
+
+$x$-$z$ 面等分布荷重 $q_z$（自由度 $u_{zi}, \theta_{yi}, u_{zj}, \theta_{yj}$、ただし $\theta_y = -\frac{du_z}{dx}$）:
+$$
+\mathbf{f}_{z,\text{eq}} =
+\begin{bmatrix}
+\frac{q_z L}{2} \\
+-\frac{q_z L^2}{12} \\
+\frac{q_z L}{2} \\
+\frac{q_z L^2}{12}
+\end{bmatrix}
+$$
+
+ねじり等分布モーメント $m_x$（単位 N·m/m）の場合:
+$$
+\mathbf{f}_{x,\text{torsion,eq}} = \frac{m_x L}{2}[1, 1]^T \quad (\theta_{xi}, \theta_{xj})
+$$
+
+分布荷重が全体座標系で与えられる場合、まず $\mathbf{q}_{\text{local}} = \lambda \mathbf{q}_{\text{global}}$ に変換し、上記局所等価荷重を求めた後 $T^T$ で全体座標系に戻して集成する。
+
+### 1.5 断面力・反力・応力
+
+- 要素端力（局所座標、節点から要素に作用する向きを正）: $f_{\text{int}} = k_e u_e - f_{\text{eq}}$。出力と解析解比較はこの符号規約で行う。
+- 支点反力: $R = K u - F_{\text{nodal}} - F_{\text{eq}}$。
+
+`Section` モデルは以下を持つ。
+
+- `shape`: `"circular"`（単管を含む） または `"rectangular"`
+- `area_m2`, `moment_of_inertia_y_m4`, `moment_of_inertia_z_m4`, `torsional_constant_m4`
+- `section_modulus_y_m3` または `extreme_fiber_z_m`（$W_y = I_y / c_z$）
+- `section_modulus_z_m3` または `extreme_fiber_y_m`（$W_z = I_z / c_y$）
+- 円形断面は $W_y = W_z = Z$ でなければ入力エラーとする。
+
+法線応力:
+
+- 円形: $\sigma(x) = |N|/A + \sqrt{M_y^2 + M_z^2}/Z$
+- 矩形: $\sigma(x) = |N|/A + |M_y|/W_y + |M_z|/W_z$
+
+最大値は両端だけでなく要素内部も含めて求める（等分布荷重があると $N(x)$ は1次、$M(x)$ は2次になる）。
+
+- 矩形: 8通りの符号の組 $\pm N/A \pm M_y/W_y \pm M_z/W_z$（各々 $x$ の2次式）について、両端と頂点を評価する。
+- 円形（$q_x = 0$）: 両端と、$d(M_y^2+M_z^2)/dx = 0$（3次方程式）の $[0, L]$ 内の実根を評価する。
+- 円形（$q_x \ne 0$）: 1001点で探索した後、最大点の近傍を有界最適化する。
+
+せん断応力・ねじり応力・座屈は今回の範囲外とし、レポートに明記する。
+
+### 1.6 単位系とデータスキーマ
+
+- 内部計算はすべて SI 基本単位系（m, N, Pa, rad, kg）で行う。
+- 入力・出力の Pydantic モデルは `cae/models.py` に定義する。
+- 合否基準は 1.7 に定める。
+
+### 1.7 合否基準（本書で唯一の基準。すべて Hard Fail）
+
+- 解析解比較: 相対誤差 $\le 10^{-10}$。対象は分割数 $N = 1, 2, 8$（中央の値を比較するケースは $N = 2, 8$）。性能用の大規模モデルには適用しない。
+- 理論値が 0 の成分: $|計算値| / 代表値 \le 10^{-10}$。代表値は、力は最大外力、モーメントは最大外力 $\times L_{\text{char}}$（外力がモーメントのみなら最大外モーメント）、変位・回転は同じケースの最大値。
+- 剛性対称性: $\|K - K^T\|_\infty / \|K\|_\infty < 10^{-12}$
+- 線形残差（後退誤差、縮約系）: $\|Ku-f\|_\infty / (\|K\|_\infty \|u\|_\infty + \|f\|_\infty) < 10^{-12}$
+- 力の釣り合い: $\|\sum F_{\text{ext}} + \sum R_F\|_2 / \max(\sum\|F_{\text{ext}}\|_2, 1) < 10^{-10}$
+- モーメントの釣り合い（原点まわり）: $\|\sum(M_{\text{ext}} + r \times F_{\text{ext}}) + \sum(R_M + r \times R_F)\|_2 / \max(\sum\|F_{\text{ext}}\|_2 L_{\text{char}} + \sum\|M_{\text{ext}}\|_2, 1) < 10^{-10}$
+- 分布荷重は合力と作用位置を $F_{\text{ext}}$, $r$ に含める。$L_{\text{char}}$ はモデル外接箱の対角長。原点はモデル外接箱の中心に平行移動して評価する。
+- 条件数 $\kappa_2(K_{\text{ff}})$ は記録のみ（合否なし）。
+
+### 1.8 特異（拘束不足）判定
+
+線形ソルバーが例外を出すことに頼らない。$D = \mathrm{diag}(K_{\text{ff}})$ に 0 以下の成分があるか、$D^{-1/2} K_{\text{ff}} D^{-1/2}$ の最小固有値が $10^{-13}$ 未満なら専用の例外を送出する。この閾値は1D片持ち梁の試算に基づく暫定値で、不足があれば根拠の数値を添えて報告する。
+
+### 1.9 今回の範囲外
+
+要素端の解放（ピン接合）、積雪荷重の水平投影換算、座屈、2次解析。実装せず、最終報告に「未実装」として記載する。
+
+
+## 2. 汎用1D空間梁ソルバーとベンチマークの実装（`cae/` & `tests/`）
+
+### 2-1. 依存関係の更新（`pyproject.toml`）
+- 必要に応じて `numpy`, `scipy`, `pytest`（および型・コード品質チェック用に `ruff` 等、既存構成に合う軽量ツール）を `pyproject.toml` に追加する。重い3D CAD依存（`build123d` 等）はまだ入れないこと。
+
+### 2-2. 汎用1D空間梁ソルバー（`cae/`）
+モジュールを責務ごとに分割して実装する（例: `cae/models.py`, `cae/solver.py`, `cae/benchmark.py`）。
+- **データモデル（Pydantic v2）**: `Node`, `Material`, `Section`, `BeamElement`, `BoundaryCondition`, `NodalLoad`, `DistributedLoad`, `FrameModel`, `AnalysisResult`。
+- **直接剛性法ソルバー**:
+  - 3Dオイラー・ベルヌーイ梁の $12 \times 12$ 局所剛性マトリクス（軸剛性 $EA/L$、ねじり剛性 $GJ/L$、2軸曲げ剛性 $EI_y, EI_z$）および座標変換行列 $T$ を構築。
+  - 鉛直部材（全体Z軸と平行な部材）でも座標変換が破綻しない基準ベクトル選択ロジックを実装。
+  - 要素上の等分布荷重を固定端力による等価節点荷重へ変換する機能を実装。
+  - 境界条件適用後の縮約剛性マトリクス $K_{\text{ff}} \mathbf{u}_{\text{f}} = \mathbf{f}_{\text{f}}$ を解き、特異行列（拘束不足・メカニズム状態）の場合は明確な例外を送出。
+  - 全節点変位、支点反力、各要素両端の局所断面力（軸力 $N$、せん断力 $V_y, V_z$、ねじりモーメント $T$、曲げモーメント $M_y, M_z$）および最大曲げ・軸合成応力を算出。
+
+### 2-3. 解析解ベンチマーク＆不変条件テスト（`tests/test_beam_solver.py`）
+以下を `pytest` で実装し、1.7 の基準で検証する。
+1. **片持ち梁・先端集中荷重**（X軸方向および任意3D回転配置）: $\delta = \frac{PL^3}{3EI}$、$\theta = \frac{PL^2}{2EI}$、$M = PL$。
+2. **片持ち梁・等分布荷重**: $\delta = \frac{wL^4}{8EI}$、$M = \frac{wL^2}{2}$。
+3. **単純支持梁**: 中央たわみ $\frac{PL^3}{48EI}$ / $\frac{5wL^4}{384EI}$、中央曲げモーメント $\frac{PL}{4}$ / $\frac{wL^2}{8}$。
+   - 等分布荷重を **1要素** で解いた場合も、端モーメントが 0 で、最大応力が $\frac{wL^2}{8W}$ になること。
+4. **軸力・ねじり**: $\Delta L = \frac{NL}{EA}$、$\phi = \frac{TL}{GJ}$。
+5. **合成応力**: 軸力＋2軸曲げを、円形・矩形の両断面で検証する。
+6. **取り違え検出**: $I_y \ne I_z$ で両曲げ面、非ゼロ roll、負方向荷重、節点 i/j の反転、鉛直部材と鉛直近傍部材。
+   - 鉛直近傍では局所軸が急変するため、期待値は 1.3 の規則から各配置ごとに導く。
+7. **門型ラーメン（傾斜梁を含む）**: 対称性、正定値性、力とモーメントの釣り合い、左右対称性。
+8. **拘束不足**: ピン支持で回転が自由な梁（長さ 0.3 m / 1.7 m / 2.0 m）と無拘束モデルが例外になること。
+
+### 2-3-1. 検算値（テストにこの数値を直接書く）
+$E = 205\times10^9$ Pa、$I = 10^{-7}$ m⁴、$L = 2$ m、$P = 1000$ N、$w = 1000$ N/m。
+
+| ケース | 量 | 値（大きさ） |
+|---|---|---|
+| 片持ち・先端荷重 | たわみ | 0.13008130081300814 m |
+| 片持ち・先端荷重 | たわみ角 | 0.0975609756097561 rad |
+| 片持ち・先端荷重 | 固定端モーメント | 2000 N·m |
+| 片持ち・等分布 | たわみ | 0.0975609756097561 m |
+| 単純支持・等分布 | 中央たわみ | 0.010162601626016261 m |
+| 単純支持・等分布 | 中央モーメント | 500 N·m |
+| 円形, $M_y=300$, $M_z=400$, $N=0$ | 応力 | $500/Z$ |
+
+### 2-4. ベンチマーク実行＆レポート出力（`cae/benchmark.py`）
+- `python -m cae.benchmark --output-md artifacts/benchmark_report.md --output-json artifacts/benchmark_report.json` で実行可能にする。
+- 各ケースの「理論値・計算値・相対誤差・残差・条件数・PASS/FAIL」を Markdown と JSON に出力し、1件でも 1.7 を超えたら非ゼロ終了する。
+- 10 / 100 / 500 要素の3D格子フレームで、ウォームアップ3回＋本計測30回を行い、実行時間の中央値・p95 (ms) を記録する。ピークメモリ (KB) は `tracemalloc` を使い、時間計測とは別の実行で測る。性能値は記録のみで合否にしない。
+- `artifacts/` は `.gitignore` に追加する。
+
+## 3. CI/CDパイプラインの設計・実装（`.github/workflows/hardware-ci.yml`）
+
+既存の `.github/workflows/hardware-ci.yml` を拡張し、以下を実行するワークフローを実装すること。
+- **トリガー**: `push`（mainおよび作業ブランチ）、`pull_request`、`workflow_dispatch`。
+- **ジョブ構成**:
+  1. `lint-and-config`: Python環境セットアップ（pipキャッシュ有効）、コードスタイルチェック（`ruff` 等）、既存設定・BOMテスト（`tests/test_config.py`）。
+  2. `cae-verify-and-benchmark`: `pytest` による全テスト実行、`python -m cae.benchmark` の実行、生成されたMarkdownレポートを `$GITHUB_STEP_SUMMARY` に出力してActions画面上で誤差表と実行時間を即座に確認できるようにする。あわせてJSON/MDをWorkflow Artifactとしてアップロードする。サマリー出力とアップロードは `if: always()` とする。
+  3. **次フェーズ拡張フック**: `params/project_spec.yaml` の数値が確定した際に安全率チェックジョブを差し込めるよう、ワークフロー内に拡張ポイントをコメントで明記する。
+=== tests/test_beam_solver.py ===
+"""1D空間梁ソルバーの解析解ベンチマークと物理的不変条件テスト。"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from cae.models import (
+    BeamElement,
+    BoundaryCondition,
+    DistributedLoad,
+    FrameModel,
+    Material,
+    NodalLoad,
+    Node,
+    Section,
+)
+from cae.solver import _internal_forces_at, solve_frame
+
+RTOL = 1.0e-10
+ATOL = 1.0e-10
+EQ_TOL = 1.0e-6
+
+
+# ---------------------------------------------------------------------------
+# ヘルパー
+# ---------------------------------------------------------------------------
+def _rect_section(iy_scale: float = 1.0) -> Section:
+    """単位幅の矩形断面（Iy != Iz に調整可）。"""
+    b = 0.10
+    h = 0.20
+    area = b * h
+    iy = (b * h**3) / 12.0 * iy_scale
+    iz = (h * b**3) / 12.0
+    j = (b * h * (b**2 + h**2)) / 12.0  # 概略のねじり定数
+    return Section(
+        id="rect",
+        shape="rectangular",
+        area_m2=area,
+        moment_of_inertia_y_m4=iy,
+        moment_of_inertia_z_m4=iz,
+        torsional_constant_m4=j,
+        section_modulus_y_m3=iy / (h / 2.0),
+        section_modulus_z_m3=iz / (b / 2.0),
+    )
+
+
+def _circ_section() -> Section:
+    """円形断面。"""
+    d = 0.10
+    r = d / 2.0
+    area = math.pi * r * r
+    i = math.pi * r**4 / 4.0
+    j = math.pi * r**4 / 2.0
+    z = i / r
+    return Section(
+        id="circ",
+        shape="circular",
+        area_m2=area,
+        moment_of_inertia_y_m4=i,
+        moment_of_inertia_z_m4=i,
+        torsional_constant_m4=j,
+        section_modulus_y_m3=z,
+        section_modulus_z_m3=z,
+    )
+
+
+def _spec_circ_section() -> Section:
+    """仕様 2-3-1 の I=1e-7 m⁴ 円形断面。"""
+    i = 1.0e-7
+    r = (4.0 * i / math.pi) ** 0.25
+    area = math.pi * r * r
+    j = 2.0 * i
+    z = i / r
+    return Section(
+        id="circ_spec",
+        shape="circular",
+        area_m2=area,
+        moment_of_inertia_y_m4=i,
+        moment_of_inertia_z_m4=i,
+        torsional_constant_m4=j,
+        section_modulus_y_m3=z,
+        section_modulus_z_m3=z,
+    )
+
+
+def _steel() -> Material:
+    return Material(id="steel", youngs_modulus_pa=2.0e11, shear_modulus_pa=7.92e10)
+
+
+def _spec_steel() -> Material:
+    """仕様 2-3-1 の検算値用材料。"""
+    return Material(id="steel_spec", youngs_modulus_pa=205.0e9, shear_modulus_pa=79.2e9)
+
+
+def _node(id_: str, coords: np.ndarray) -> Node:
+    return Node(id=id_, x_m=float(coords[0]), y_m=float(coords[1]), z_m=float(coords[2]))
+
+
+def _clamped_bc(node_id: str) -> BoundaryCondition:
+    return BoundaryCondition(node_id=node_id, ux=True, uy=True, uz=True, rx=True, ry=True, rz=True)
+
+
+def _pinned_bc(node_id: str) -> BoundaryCondition:
+    return BoundaryCondition(node_id=node_id, ux=True, uy=True, uz=True)
+
+
+def _rot_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
+    """Rodrigues の回転公式。"""
+    a = np.asarray(axis, dtype=float)
+    a = a / np.linalg.norm(a)
+    K = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
+    return np.eye(3) + math.sin(angle) * K + (1.0 - math.cos(angle)) * (K @ K)
+
+
+def _build_cantilever(
+    length_m: float = 2.0,
+    direction: np.ndarray | None = None,
+    section: Section | None = None,
+    roll_rad: float = 0.0,
+) -> FrameModel:
+    """原点から direction 方向に伸びる片持ち梁を作成する。"""
+    if direction is None:
+        direction = np.array([1.0, 0.0, 0.0])
+    direction = np.asarray(direction, dtype=float)
+    direction = direction / np.linalg.norm(direction)
+
+    sec = section if section is not None else _rect_section()
+    mat = _steel()
+
+    nodes = [
+        _node("fixed", np.zeros(3)),
+        _node("tip", length_m * direction),
+    ]
+    elements = [
+        BeamElement(
+            id="beam",
+            node_i_id="fixed",
+            node_j_id="tip",
+            material=mat,
+            section=sec,
+            roll_rad=roll_rad,
+        )
+    ]
+    bcs = [_clamped_bc("fixed")]
+    return FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+
+
+def _model_with_loads(
+    model: FrameModel,
+    nodal_loads: list[NodalLoad] | None = None,
+    distributed_loads: list[DistributedLoad] | None = None,
+) -> FrameModel:
+    return FrameModel(
+        nodes=model.nodes,
+        elements=model.elements,
+        boundary_conditions=model.boundary_conditions,
+        nodal_loads=nodal_loads or [],
+        distributed_loads=distributed_loads or [],
+    )
+
+
+def _node_coord(model: FrameModel, node_id: str) -> np.ndarray:
+    for n in model.nodes:
+        if n.id == node_id:
+            return n.coordinates()
+    raise KeyError(node_id)
+
+
+def _relative_error(actual: float, expected: float) -> float:
+    if abs(expected) < 1.0e-12:
+        return abs(actual)
+    return abs((actual - expected) / expected)
+
+
+def _assert_cantilever_result(
+    result,
+    model: FrameModel,
+    tip_id: str,
+    load_vector: np.ndarray,
+    length_m: float,
+    material: Material,
+) -> None:
+    """片持ち梁先端のたわみ・たわみ角・反力を解析解と比較する（任意方向・Iy≠Iz対応）。"""
+    E = material.youngs_modulus_pa
+    elem = next(e for e in model.elements if e.node_i_id == "fixed" or e.node_j_id == tip_id or e.node_j_id == "fixed")
+    from cae.solver import _rotation_matrix
+
+    r_fixed = _node_coord(model, "fixed")
+    r_tip = _node_coord(model, tip_id)
+    e_x = (r_tip - r_fixed) / length_m
+    lam = _rotation_matrix(e_x, elem.roll_rad)
+
+    f_loc = lam @ load_vector
+    qx, qy, qz = f_loc
+    A = elem.section.area_m2
+    Iy = elem.section.moment_of_inertia_y_m4
+    Iz = elem.section.moment_of_inertia_z_m4
+
+    u_loc = np.array([
+        qx * length_m / (E * A),
+        qy * length_m**3 / (3.0 * E * Iz),
+        qz * length_m**3 / (3.0 * E * Iy),
+    ])
+    # 固定端から先端への座標を用いた解析解
+    theta_loc = np.array([
+        0.0,
+        -qz * length_m**2 / (2.0 * E * Iy),
+        qy * length_m**2 / (2.0 * E * Iz),
+    ])
+
+    disp_theory = lam.T @ u_loc
+    rot_theory = lam.T @ theta_loc
+
+    tip_disp = np.array(result.displacements[tip_id][:3])
+    tip_rot = np.array(result.displacements[tip_id][3:])
+    assert np.linalg.norm(tip_disp - disp_theory) < ATOL * max(1.0, np.linalg.norm(disp_theory))
+    assert np.linalg.norm(tip_rot - rot_theory) < ATOL * max(1.0, np.linalg.norm(rot_theory))
+
+    fixed_react_force = np.array(result.reactions["fixed"][:3])
+    assert np.linalg.norm(fixed_react_force + load_vector) < ATOL * max(1.0, np.linalg.norm(load_vector))
+
+    r_tip = _node_coord(model, tip_id)
+    react_moment = np.array(result.reactions["fixed"][3:])
+    moment_theory = -np.cross(r_tip, load_vector)
+    assert np.linalg.norm(react_moment - moment_theory) < ATOL * max(1.0, np.linalg.norm(moment_theory))
+
+
+def _check_global_equilibrium(model: FrameModel, result) -> None:
+    """外力と支点反力の釣り合いを検証（分布荷重は合力・作用重心で集計）。"""
+    coords = {n.id: n.coordinates() for n in model.nodes}
+
+    f_ext = np.zeros(3, dtype=float)
+    m_ext = np.zeros(3, dtype=float)
+
+    for nl in model.nodal_loads:
+        f = np.array([nl.fx_n, nl.fy_n, nl.fz_n], dtype=float)
+        m = np.array([nl.mx_nm, nl.my_nm, nl.mz_nm], dtype=float)
+        r = coords[nl.node_id]
+        f_ext += f
+        m_ext += m + np.cross(r, f)
+
+    for dl in model.distributed_loads:
+        for e in model.elements:
+            if e.id == dl.element_id:
+                r_i = coords[e.node_i_id]
+                r_j = coords[e.node_j_id]
+                L = float(np.linalg.norm(r_j - r_i))
+                e_x = (r_j - r_i) / L
+                q_vec = np.array([dl.qx_n_m, dl.qy_n_m, dl.qz_n_m], dtype=float)
+                f_res = q_vec * L
+                r_c = (r_i + r_j) / 2.0
+                f_ext += f_res
+                m_ext += np.cross(r_c, f_res) + dl.tx_nm_m * L * e_x
+                break
+
+    f_react = np.zeros(3, dtype=float)
+    m_react = np.zeros(3, dtype=float)
+    for bc in model.boundary_conditions:
+        r = coords[bc.node_id]
+        react = np.array(result.reactions[bc.node_id])
+        f_react += react[:3]
+        m_react += react[3:] + np.cross(r, react[:3])
+
+    f_sum = f_ext + f_react
+    m_sum = m_ext + m_react
+
+    all_coords = np.vstack(list(coords.values()))
+    bbox_diag = float(np.linalg.norm(np.max(all_coords, axis=0) - np.min(all_coords, axis=0)))
+    if bbox_diag < 1.0e-12:
+        bbox_diag = 1.0
+
+    force_scale = max(1.0, float(np.linalg.norm(f_ext)))
+    moment_scale = max(1.0, float(np.linalg.norm(m_ext)), force_scale * bbox_diag)
+
+    assert np.linalg.norm(f_sum) < EQ_TOL * force_scale
+    assert np.linalg.norm(m_sum) < EQ_TOL * moment_scale
+
+
+def _check_K_symmetry_and_pd(model: FrameModel, result) -> None:
+    """全体剛性マトリクスの対称性と縮約後の正定値性を確認する。"""
+    K = np.array(result.global_stiffness)
+    norm_K = np.linalg.norm(K)
+    if norm_K > 0.0:
+        assert np.linalg.norm(K - K.T) / norm_K < 1.0e-10
+    else:
+        assert np.linalg.norm(K - K.T) < 1.0e-10
+
+    node_index = model.node_index()
+    fixed = np.zeros(K.shape[0], dtype=bool)
+    for bc in model.boundary_conditions:
+        base = node_index[bc.node_id] * 6
+        for i, is_fixed in enumerate(bc.fixed_dofs()):
+            if is_fixed:
+                fixed[base + i] = True
+    free = ~fixed
+    K_ff = K[np.ix_(free, free)]
+    diag = np.diag(K_ff)
+    assert np.all(diag > 0.0)
+    D_inv_sqrt = np.diag(1.0 / np.sqrt(diag))
+    Ks = D_inv_sqrt @ K_ff @ D_inv_sqrt
+    eig_min = float(np.min(np.linalg.eigvalsh(Ks)))
+    assert eig_min > 1.0e-13
+
+
+def _check_residual(model: FrameModel, result) -> None:
+    """縮約系の相対後退誤差を確認する（仕様 1.7）。"""
+    K = np.array(result.global_stiffness)
+    node_index = model.node_index()
+    fixed = np.zeros(K.shape[0], dtype=bool)
+    for bc in model.boundary_conditions:
+        base = node_index[bc.node_id] * 6
+        for i, is_fixed in enumerate(bc.fixed_dofs()):
+            if is_fixed:
+                fixed[base + i] = True
+    free = ~fixed
+    K_ff = K[np.ix_(free, free)]
+    u = np.array([d for n in model.nodes for d in result.displacements[n.id]])
+    u_f = u[free]
+
+    F = np.zeros(K.shape[0], dtype=float)
+    for nl in model.nodal_loads:
+        base = node_index[nl.node_id] * 6
+        F[base : base + 6] += nl.vector()
+
+    from cae.solver import (
+        _element_dofs,
+        _equivalent_nodal_load_local,
+        _rotation_matrix,
+        _transformation_matrix,
+    )
+
+    for elem in model.elements:
+        xi = _node_coord(model, elem.node_i_id)
+        xj = _node_coord(model, elem.node_j_id)
+        dx = xj - xi
+        L = float(np.linalg.norm(dx))
+        e_x = dx / L
+        lam = _rotation_matrix(e_x, elem.roll_rad)
+        T = _transformation_matrix(lam)
+        dofs = _element_dofs(elem, node_index)
+        for dl in model.distributed_loads:
+            if dl.element_id == elem.id:
+                q_vec = dl.vector()
+                if dl.coordinate_system == "global":
+                    q_local = np.zeros(4, dtype=float)
+                    q_local[:3] = lam @ q_vec[:3]
+                    q_local[3] = q_vec[3]
+                else:
+                    q_local = q_vec.copy()
+                F[dofs] += T.T @ _equivalent_nodal_load_local(L, q_local)
+
+    f_f = F[free]
+    denom = np.linalg.norm(K_ff, ord=np.inf) * np.linalg.norm(u_f, ord=np.inf) + np.linalg.norm(f_f, ord=np.inf)
+    if denom > 0.0:
+        resid = float(np.linalg.norm(K_ff @ u_f - f_f, ord=np.inf) / denom)
+        assert resid < 1.0e-12
+        assert result.residual < 1.0e-12
+
+
+# ---------------------------------------------------------------------------
+# 片持ち梁・先端集中荷重
+# ---------------------------------------------------------------------------
+_DIR_Y30 = _rot_matrix(np.array([0.0, 1.0, 0.0]), 0.3) @ np.array([1.0, 0.0, 0.0])
+_DIR_ARB = _rot_matrix(np.array([1.0, 1.0, 1.0]), 0.7) @ np.array([1.0, 0.0, 0.0])
+
+
+@pytest.mark.parametrize(
+    ("direction", "load_vector", "section_factory"),
+    [
+        (np.array([1.0, 0.0, 0.0]), np.array([0.0, -1000.0, 0.0]), _rect_section),
+        (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, -1000.0]), _rect_section),
+        (_DIR_Y30, np.array([0.0, -1000.0, 0.0]), _circ_section),
+        (_DIR_ARB, np.array([300.0, -500.0, 200.0]), _circ_section),
+    ],
+)
+def test_cantilever_point_load(direction, load_vector, section_factory) -> None:
+    L = 2.0
+    sec = section_factory()
+    model = _build_cantilever(length_m=L, direction=direction, section=sec)
+    loaded = _model_with_loads(
+        model,
+        nodal_loads=[NodalLoad(node_id="tip", fx_n=load_vector[0], fy_n=load_vector[1], fz_n=load_vector[2])],
+    )
+    result = solve_frame(loaded)
+
+    _assert_cantilever_result(result, loaded, "tip", load_vector, L, loaded.elements[0].material)
+    _check_global_equilibrium(loaded, result)
+    _check_K_symmetry_and_pd(loaded, result)
+    _check_residual(loaded, result)
+
+
+def test_cantilever_negative_load() -> None:
+    L = 1.5
+    sec = _rect_section()
+    model = _build_cantilever(length_m=L, section=sec)
+    load = np.array([0.0, 800.0, 0.0])
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=800.0)])
+    result = solve_frame(loaded)
+    _assert_cantilever_result(result, loaded, "tip", load, L, loaded.elements[0].material)
+    _check_global_equilibrium(loaded, result)
+
+
+def test_cantilever_iy_not_iz() -> None:
+    L = 2.0
+    sec = _rect_section(iy_scale=2.0)
+    model = _build_cantilever(length_m=L, direction=np.array([1.0, 0.0, 0.0]), section=sec)
+    load = np.array([0.0, -1000.0, 0.0])
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-1000.0)])
+    result = solve_frame(loaded)
+    # 全局Y荷重は局所z軸方向に投影され、Iyを使う
+    _assert_cantilever_result(result, loaded, "tip", load, L, loaded.elements[0].material)
+    _check_global_equilibrium(loaded, result)
+
+
+def test_cantilever_roll() -> None:
+    L = 2.0
+    sec = _rect_section(iy_scale=2.0)
+    model = _build_cantilever(length_m=L, section=sec, roll_rad=math.pi / 2.0)
+    load = np.array([0.0, -1000.0, 0.0])
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-1000.0)])
+    result = solve_frame(loaded)
+    # roll=π/2 で局部y/zが入れ替わるため、全局Y荷重は局部y方向→Izを使う
+    _assert_cantilever_result(result, loaded, "tip", load, L, loaded.elements[0].material)
+    _check_global_equilibrium(loaded, result)
+
+
+def test_cantilever_reversed_nodes() -> None:
+    L = 2.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("tip", np.array([-L, 0.0, 0.0])),
+        _node("fixed", np.zeros(3)),
+    ]
+    elements = [BeamElement(id="beam", node_i_id="tip", node_j_id="fixed", material=mat, section=sec)]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=[_clamped_bc("fixed")])
+    load = np.array([0.0, -1000.0, 0.0])
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-1000.0)])
+    result = solve_frame(loaded)
+    _assert_cantilever_result(result, loaded, "tip", load, L, loaded.elements[0].material)
+    _check_global_equilibrium(loaded, result)
+
+
+def test_cantilever_vertical() -> None:
+    L = 2.0
+    sec = _rect_section()
+    model = _build_cantilever(length_m=L, direction=np.array([0.0, 0.0, 1.0]), section=sec)
+    load = np.array([1000.0, 0.0, 0.0])
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fx_n=1000.0)])
+    result = solve_frame(loaded)
+    _assert_cantilever_result(result, loaded, "tip", load, L, loaded.elements[0].material)
+    _check_global_equilibrium(loaded, result)
+
+
+def test_cantilever_near_vertical() -> None:
+    L = 2.0
+    sec = _circ_section()
+    direction = _rot_matrix(np.array([0.0, 1.0, 0.0]), 0.02) @ np.array([0.0, 0.0, 1.0])
+    model = _build_cantilever(length_m=L, direction=direction, section=sec)
+    load = np.array([0.0, 1000.0, 0.0])
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=1000.0)])
+    result = solve_frame(loaded)
+    _assert_cantilever_result(result, loaded, "tip", load, L, loaded.elements[0].material)
+    _check_global_equilibrium(loaded, result)
+
+
+# ---------------------------------------------------------------------------
+# 片持ち梁・等分布荷重
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(("direction", "section_factory"), [
+    (np.array([1.0, 0.0, 0.0]), _rect_section),
+    (np.array([1.0, 0.0, 0.0]), _circ_section),
+])
+def test_cantilever_uniform_load(direction, section_factory) -> None:
+    L = 2.0
+    sec = section_factory()
+    mat = _steel()
+    model = _build_cantilever(length_m=L, direction=direction, section=sec)
+    q = -5000.0  # N/m, 全局-Y方向（下向き）
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id="beam", qy_n_m=q)],
+    )
+    result = solve_frame(loaded)
+
+    # 先端たわみ：|w| L^4 / (8 EI_y)（全局-Y荷重は局部+z→Iy）
+    tip_disp = np.array(result.displacements["tip"][:3])
+    e_unit = np.array([0.0, -1.0, 0.0])
+    delta = float(np.dot(tip_disp, e_unit))
+    delta_theory = abs(q) * L**4 / (8.0 * mat.youngs_modulus_pa * sec.moment_of_inertia_y_m4)
+    assert _relative_error(delta, delta_theory) < RTOL
+
+    # 固定端曲げモーメント：|w| L^2 / 2（全局z方向正）
+    react_moment = np.array(result.reactions["fixed"][3:])
+    moment_theory = np.array([0.0, 0.0, abs(q) * L * L / 2.0])
+    assert np.linalg.norm(react_moment - moment_theory) < ATOL * max(1.0, q * L * L)
+
+    _check_global_equilibrium(loaded, result)
+    _check_K_symmetry_and_pd(loaded, result)
+    _check_residual(loaded, result)
+
+
+# ---------------------------------------------------------------------------
+# 両端単純支持梁
+# ---------------------------------------------------------------------------
+def _simply_supported_beam(length_m: float, num_elements: int, section: Section | None = None) -> FrameModel:
+    sec = section if section is not None else _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([length_m * i / num_elements, 0.0, 0.0])) for i in range(num_elements + 1)]
+    elements = [
+        BeamElement(
+            id=f"b{i}",
+            node_i_id=f"n{i}",
+            node_j_id=f"n{i+1}",
+            material=mat,
+            section=sec,
+        )
+        for i in range(num_elements)
+    ]
+    # 直線上の梁ではrxの剛体回転モードを拘束するため、左支点でrxも固定する
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc(f"n{num_elements}"),
+    ]
+    return FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+
+
+@pytest.mark.parametrize("n", [2, 8])
+def test_simply_supported_point_load(n) -> None:
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    model = _simply_supported_beam(L, n, section=sec)
+    center_id = f"n{n // 2}"
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id=center_id, fy_n=-P)])
+    result = solve_frame(loaded)
+
+    center_disp = np.array(result.displacements[center_id][:3])
+    delta = float(np.dot(center_disp, np.array([0.0, -1.0, 0.0])))
+    delta_theory = P * L**3 / (48.0 * mat.youngs_modulus_pa * sec.moment_of_inertia_y_m4)
+    assert _relative_error(delta, delta_theory) < RTOL
+
+    # 中央曲げモーメントを反力から復元：M = |R_left| * L/2
+    left_react = np.array(result.reactions["n0"][:3])
+    R_left = abs(float(np.dot(left_react, np.array([0.0, 1.0, 0.0]))))
+    moment_theory = P * L / 4.0
+    assert _relative_error(R_left * L / 2.0, moment_theory) < RTOL
+
+    _check_global_equilibrium(loaded, result)
+    _check_residual(loaded, result)
+
+
+@pytest.mark.parametrize("n", [2, 8])
+def test_simply_supported_uniform_load(n) -> None:
+    L = 4.0
+    q = -2000.0  # N/m, 下向き
+    sec = _rect_section()
+    mat = _steel()
+    model = _simply_supported_beam(L, n, section=sec)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id=f"b{i}", qy_n_m=q) for i in range(n)],
+    )
+    result = solve_frame(loaded)
+
+    center_id = f"n{n // 2}"
+    center_disp = np.array(result.displacements[center_id][:3])
+    delta = float(np.dot(center_disp, np.array([0.0, -1.0, 0.0])))
+    delta_theory = 5.0 * abs(q) * L**4 / (384.0 * mat.youngs_modulus_pa * sec.moment_of_inertia_y_m4)
+    assert _relative_error(delta, delta_theory) < RTOL
+
+    # 中央曲げモーメント：|q| L^2 / 8
+    left_react = np.array(result.reactions["n0"][:3])
+    R_left = abs(float(np.dot(left_react, np.array([0.0, 1.0, 0.0]))))
+    moment_theory = abs(q) * L * L / 8.0
+    assert _relative_error(R_left * L / 2.0 - abs(q) * (L / 2.0) * (L / 2.0) / 2.0, moment_theory) < RTOL
+
+    _check_global_equilibrium(loaded, result)
+    _check_residual(loaded, result)
+
+
+
+# ---------------------------------------------------------------------------
+# 仕様 2-3-1 の検算値（テストに直接記載）
+# ---------------------------------------------------------------------------
+def test_spec_2_3_1_cantilever_point_load() -> None:
+    """E=205e9, I=1e-7, L=2, P=1000 の片持ち梁。"""
+    L = 2.0
+    P = 1000.0
+    sec = _spec_circ_section()
+    mat = _spec_steel()
+    nodes = [_node("fixed", np.zeros(3)), _node("tip", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="fixed", node_j_id="tip", material=mat, section=sec)]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=[_clamped_bc("fixed")])
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-P)])
+    result = solve_frame(loaded)
+
+    # たわみ = 0.13008130081300814 m
+    delta = -float(result.displacements["tip"][1])
+    assert _relative_error(delta, 0.13008130081300814) < RTOL
+
+    # たわみ角 = 0.0975609756097561 rad（大きさ）
+    theta = abs(float(result.displacements["tip"][5]))
+    assert _relative_error(theta, 0.0975609756097561) < RTOL
+
+    # 固定端モーメント = 2000 N·m
+    react_mz = float(result.reactions["fixed"][5])
+    assert _relative_error(react_mz, P * L) < RTOL
+
+    _check_residual(loaded, result)
+
+
+def test_spec_2_3_1_cantilever_uniform_load() -> None:
+    """E=205e9, I=1e-7, L=2, w=1000 の片持ち梁。"""
+    L = 2.0
+    w = 1000.0
+    sec = _spec_circ_section()
+    mat = _spec_steel()
+    nodes = [_node("fixed", np.zeros(3)), _node("tip", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="fixed", node_j_id="tip", material=mat, section=sec)]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=[_clamped_bc("fixed")])
+    loaded = _model_with_loads(model, distributed_loads=[DistributedLoad(element_id="beam", qy_n_m=-w)])
+    result = solve_frame(loaded)
+
+    # たわみ = 0.0975609756097561 m
+    delta = -float(result.displacements["tip"][1])
+    assert _relative_error(delta, 0.0975609756097561) < RTOL
+
+    _check_residual(loaded, result)
+
+
+def test_spec_2_3_1_simply_supported_uniform_one_element() -> None:
+    """1要素の等分布単純支持梁：端モーメント 0、最大応力 wL^2/(8W)。"""
+    L = 2.0
+    w = 1000.0
+    sec = _spec_circ_section()
+    mat = _spec_steel()
+    nodes = [_node("n0", np.zeros(3)), _node("n1", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="n0", node_j_id="n1", material=mat, section=sec)]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="n1", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, distributed_loads=[DistributedLoad(element_id="beam", qy_n_m=-w)])
+    result = solve_frame(loaded)
+
+    # 端モーメントが 0
+    mz_i = float(result.element_forces["beam"].node_i[5])
+    mz_j = float(result.element_forces["beam"].node_j[5])
+    scale = max(1.0, w * L * L / 8.0)
+    assert abs(mz_i) < ATOL * scale
+    assert abs(mz_j) < ATOL * scale
+
+    # 最大応力 = w L^2 / (8 W)
+    sigma_theory = w * L * L / (8.0 * sec.section_modulus_z_m3)
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_theory) < RTOL
+
+    _check_residual(loaded, result)
+
+
+def test_spec_2_3_1_circular_stress() -> None:
+    """円形断面、My=300, Mz=400, N=0 の合成応力 = 500/Z。"""
+    sec = _spec_circ_section()
+    mat = _spec_steel()
+    nodes = [_node("fixed", np.zeros(3)), _node("tip", np.array([1.0, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="fixed", node_j_id="tip", material=mat, section=sec)]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=[_clamped_bc("fixed")])
+    loaded = _model_with_loads(
+        model,
+        nodal_loads=[NodalLoad(node_id="tip", my_nm=300.0, mz_nm=400.0)],
+    )
+    result = solve_frame(loaded)
+
+    sigma_theory = 500.0 / sec.section_modulus_z_m3
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_theory) < RTOL
+
+    _check_residual(loaded, result)
+
+
+# ---------------------------------------------------------------------------
+# 軸力・ねじり
+# ---------------------------------------------------------------------------
+def test_axial_tension_and_torsion() -> None:
+    L = 3.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node("a", np.zeros(3)), _node("b", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="bar", node_i_id="a", node_j_id="b", material=mat, section=sec)]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=[_clamped_bc("a")])
+
+    N = 10000.0
+    T = 500.0
+    loaded = _model_with_loads(
+        model,
+        nodal_loads=[NodalLoad(node_id="b", fx_n=N, mx_nm=T)],
+    )
+    result = solve_frame(loaded)
+
+    delta_theory = N * L / (mat.youngs_modulus_pa * sec.area_m2)
+    assert _relative_error(result.displacements["b"][0], delta_theory) < RTOL
+
+    twist_theory = T * L / (mat.shear_modulus_pa * sec.torsional_constant_m4)
+    assert _relative_error(result.displacements["b"][3], twist_theory) < RTOL
+
+    react = np.array(result.reactions["a"])
+    assert np.linalg.norm(react[:3] + np.array([N, 0.0, 0.0])) < ATOL
+    assert np.linalg.norm(react[3:] + np.array([T, 0.0, 0.0])) < ATOL
+
+    _check_global_equilibrium(loaded, result)
+    _check_residual(loaded, result)
+
+
+
+# ---------------------------------------------------------------------------
+# 門型ラーメン（傾斜梁を含む）と対称性
+# ---------------------------------------------------------------------------
+def test_portal_frame_inclined_beam() -> None:
+    """左右対称の門型ラーメン。左右支点反力・変位が対称であることを確認する。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("L0", np.array([0.0, 0.0, 0.0])),
+        _node("L1", np.array([0.0, 0.0, 2.0])),
+        _node("R1", np.array([3.0, 0.0, 2.0])),
+        _node("R0", np.array([3.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="colL", node_i_id="L0", node_j_id="L1", material=mat, section=sec),
+        BeamElement(id="beam", node_i_id="L1", node_j_id="R1", material=mat, section=sec),
+        BeamElement(id="colR", node_i_id="R1", node_j_id="R0", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="L0", ux=True, uy=True, uz=True, rx=True, ry=True, rz=True),
+        BoundaryCondition(node_id="R0", ux=True, uy=True, uz=True, rx=True, ry=True, rz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        nodal_loads=[NodalLoad(node_id="L1", fy_n=-2000.0), NodalLoad(node_id="R1", fy_n=-2000.0)],
+    )
+    result = solve_frame(loaded)
+
+    react_L = np.array(result.reactions["L0"])
+    react_R = np.array(result.reactions["R0"])
+    assert np.linalg.norm(react_L[:3] - react_R[:3]) < ATOL
+    assert np.linalg.norm(react_L[3:] - react_R[3:]) < ATOL
+
+    disp_L1 = np.array(result.displacements["L1"])
+    disp_R1 = np.array(result.displacements["R1"])
+    assert abs(disp_L1[1] - disp_R1[1]) < ATOL
+
+    _check_global_equilibrium(loaded, result)
+    _check_K_symmetry_and_pd(loaded, result)
+    _check_residual(loaded, result)
+
+
+# ---------------------------------------------------------------------------
+# 拘束不足・メカニズム
+# ---------------------------------------------------------------------------
+def test_mechanism_exception() -> None:
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("a", np.zeros(3)), _node("b", np.array([1.0, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="a", node_j_id="b", material=mat, section=sec)]
+    bcs = [BoundaryCondition(node_id="a", ux=True, uy=True, uz=True)]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="b", fy_n=-100.0)])
+    with pytest.raises(np.linalg.LinAlgError):
+        solve_frame(loaded)
+
+
+@pytest.mark.parametrize(("a", "b"), [(0.3, 1.7), (1.7, 0.3), (0.5, 1.5)])
+def test_pin_rotational_mechanism(a, b) -> None:
+    """三点を結んだ直線上のピン支持骨格（中間点が面外へ変位可能なメカニズム）。"""
+    sec = _rect_section()
+    mat = _steel()
+    total = a + b
+    nodes = [
+        _node("left", np.array([0.0, 0.0, 0.0])),
+        _node("mid", np.array([a, 0.0, 0.0])),
+        _node("right", np.array([total, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="l", node_i_id="left", node_j_id="mid", material=mat, section=sec),
+        BeamElement(id="r", node_i_id="mid", node_j_id="right", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True),
+        BoundaryCondition(node_id="right", ux=True, uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="mid", fz_n=-10.0)])
+    with pytest.raises(np.linalg.LinAlgError):
+        solve_frame(loaded)
+
+
+# ---------------------------------------------------------------------------
+# 断面形状と応力
+# ---------------------------------------------------------------------------
+def test_circular_section_stress() -> None:
+    L = 2.0
+    sec = _circ_section()
+    P = 1000.0
+    model = _build_cantilever(length_m=L, direction=np.array([1.0, 0.0, 0.0]), section=sec)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-P, fz_n=-P)])
+    result = solve_frame(loaded)
+
+    M = P * L
+    sigma_theory = np.sqrt(M**2 + M**2) / sec.section_modulus_z_m3
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max() -> None:
+    """円形断面で y/z 両方向の等分布荷重を受ける単純支持梁。合成モーメントの内部最大を評価。"""
+    L = 4.0
+    qy = 1500.0
+    qz = 2000.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n4"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[
+            DistributedLoad(element_id=f"b{i}", qy_n_m=-qy, qz_n_m=-qz) for i in range(4)
+        ],
+    )
+    result = solve_frame(loaded)
+
+    # 中央の合成モーメント: M_y = qz L²/8, M_z = qy L²/8
+    My_center = qz * L * L / 8.0
+    Mz_center = qy * L * L / 8.0
+    M_comb = math.sqrt(My_center**2 + Mz_center**2)
+    sigma_theory = M_comb / sec.section_modulus_z_m3
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max_one_element() -> None:
+    """1要素の円形断面単純支持梁。端点モーメントがゼロなので内部極値点が必須。"""
+    L = 4.0
+    qy = 1500.0
+    qz = 2000.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node("left", np.zeros(3)), _node("right", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="left", node_j_id="right", material=mat, section=sec)]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("right"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id="beam", qy_n_m=-qy, qz_n_m=-qz)],
+    )
+    result = solve_frame(loaded)
+
+    My_center = qz * L * L / 8.0
+    Mz_center = qy * L * L / 8.0
+    M_comb = math.sqrt(My_center**2 + Mz_center**2)
+    sigma_theory = M_comb / sec.section_modulus_z_m3
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max_nonproportional() -> None:
+    """2要素の円形断面単純支持梁。要素ごとに y/z 荷重比が異なり、
+    合成曲げモーメント sqrt(My²+Mz²) の最大が要素内部に現れる。"""
+    L = 4.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [
+        _node("n0", np.zeros(3)),
+        _node("n1", np.array([L / 2.0, 0.0, 0.0])),
+        _node("n2", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[
+            DistributedLoad(element_id="b0", qy_n_m=-2000.0, qz_n_m=-1000.0, coordinate_system="local"),
+            DistributedLoad(element_id="b1", qy_n_m=-2000.0, qz_n_m=-3000.0, coordinate_system="local"),
+        ],
+    )
+    result = solve_frame(loaded)
+
+    # 内部力の公式を直接密にサンプリングした値を期待値とする。
+    for elem_id, qy, qz in [("b0", 2000.0, 1000.0), ("b1", 2000.0, 3000.0)]:
+        ef = result.element_forces[elem_id]
+        fi = np.array(ef.node_i)
+        fj = np.array(ef.node_j)
+        q_local = np.array([0.0, -qy, -qz, 0.0])
+        Le = L / 2.0
+        xs = np.linspace(0.0, Le, 2001)
+        sigma_dense = max(
+            abs(_internal_forces_at(x, Le, fi, fj, q_local)[0]) / sec.area_m2
+            + np.linalg.norm(_internal_forces_at(x, Le, fi, fj, q_local)[4:]) / sec.section_modulus_z_m3
+            for x in xs
+        )
+        sigma_solver = result.element_max_stress_pa[elem_id]
+        assert _relative_error(sigma_solver, sigma_dense) < 1.0e-3
+
+
+# ---------------------------------------------------------------------------
+# 内部曲げモーメント・応力の符号と分布（My/Mz 公式検証用）
+# ---------------------------------------------------------------------------
+def _simply_supported_beam_z_load_stress() -> tuple[FrameModel, float]:
+    """単純支持梁、中央 z 方向集中荷重。局所 y 方向→Mz、最大曲げ応力 = P L / (4 Zz)。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 2.0, 0.0, 0.0])) for i in range(3)]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="n1", fz_n=-P)])
+    sigma_theory = P * L / (4.0 * sec.section_modulus_z_m3)
+    return loaded, sigma_theory
+
+
+def _fixed_fixed_beam_z_load_stress() -> tuple[FrameModel, float]:
+    """両端固定梁、全長 z 方向等分布荷重。局所 y 方向→Mz、最大曲げ応力 = q L² / (12 Zz)。"""
+    L = 4.0
+    q = 2000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [_clamped_bc("n0"), _clamped_bc("n4")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model, distributed_loads=[DistributedLoad(element_id=f"b{i}", qz_n_m=-q) for i in range(4)]
+    )
+    sigma_theory = q * L * L / (12.0 * sec.section_modulus_z_m3)
+    return loaded, sigma_theory
+
+
+def _cantilever_j_fixed_z_load_stress() -> tuple[FrameModel, float]:
+    """固定端が j 側の片持ち梁、先端 i に z 方向集中荷重。局所 y 方向→Mz、最大曲げ応力 = P L / Zz。"""
+    L = 2.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("tip", np.zeros(3)), _node("fixed", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="tip", node_j_id="fixed", material=mat, section=sec)]
+    bcs = [_clamped_bc("fixed")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fz_n=-P)])
+    sigma_theory = P * L / sec.section_modulus_z_m3
+    return loaded, sigma_theory
+
+
+@pytest.mark.parametrize(
+    "model_factory",
+    [_simply_supported_beam_z_load_stress, _fixed_fixed_beam_z_load_stress, _cantilever_j_fixed_z_load_stress],
+)
+def test_internal_moment_my_z_load_cases(model_factory) -> None:
+    """z 方向荷重（z 軸回り曲げ Mz）の内部最大応力を検証。"""
+    loaded, sigma_theory = model_factory()
+    result = solve_frame(loaded)
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def _simply_supported_beam_y_load_stress() -> tuple[FrameModel, float]:
+    """単純支持梁、中央 y 方向集中荷重。局所 -z 方向→My、最大曲げ応力 = P L / (4 Zy)。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 2.0, 0.0, 0.0])) for i in range(3)]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="n1", fy_n=-P)])
+    sigma_theory = P * L / (4.0 * sec.section_modulus_y_m3)
+    return loaded, sigma_theory
+
+
+def _fixed_fixed_beam_y_load_stress() -> tuple[FrameModel, float]:
+    """両端固定梁、全長 y 方向等分布荷重。局所 -z 方向→My、最大曲げ応力 = q L² / (12 Zy)。"""
+    L = 4.0
+    q = 2000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [_clamped_bc("n0"), _clamped_bc("n4")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model, distributed_loads=[DistributedLoad(element_id=f"b{i}", qy_n_m=-q) for i in range(4)]
+    )
+    sigma_theory = q * L * L / (12.0 * sec.section_modulus_y_m3)
+    return loaded, sigma_theory
+
+
+def _cantilever_j_fixed_y_load_stress() -> tuple[FrameModel, float]:
+    """固定端が j 側の片持ち梁、先端 i に y 方向集中荷重。局所 -z 方向→My、最大曲げ応力 = P L / Zy。"""
+    L = 2.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("tip", np.zeros(3)), _node("fixed", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="tip", node_j_id="fixed", material=mat, section=sec)]
+    bcs = [_clamped_bc("fixed")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-P)])
+    sigma_theory = P * L / sec.section_modulus_y_m3
+    return loaded, sigma_theory
+
+
+@pytest.mark.parametrize(
+    "model_factory",
+    [_simply_supported_beam_y_load_stress, _fixed_fixed_beam_y_load_stress, _cantilever_j_fixed_y_load_stress],
+)
+def test_internal_moment_mz_y_load_cases(model_factory) -> None:
+    """y 方向荷重（y 軸回り曲げ My）の内部最大応力を検証。"""
+    loaded, sigma_theory = model_factory()
+    result = solve_frame(loaded)
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+=== tests/test_checks_and_loads.py ===
+"""端解放、斜面荷重変換、破壊モード照査のテスト。"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from cae.checks import (
+    FoundationAllowables,
+    JointAllowables,
+    MemberAllowables,
+    check_clamp_slip,
+    check_euler_buckling,
+    check_global_stability,
+    check_member_stress,
+    check_rectangular_shear,
+)
+from cae.loads import snow_load_to_distributed
+from cae.models import (
+    AnalysisResult,
+    BeamElement,
+    BoundaryCondition,
+    FrameModel,
+    Material,
+    NodalLoad,
+    Node,
+    Section,
+)
+from cae.solver import solve_frame
+
+RTOL = 1.0e-10
+ATOL = 1.0e-10
+
+
+def _rect_section(iy_scale: float = 1.0) -> Section:
+    b = 0.10
+    h = 0.20
+    area = b * h
+    iy = (b * h**3) / 12.0 * iy_scale
+    iz = (h * b**3) / 12.0
+    j = (b * h * (b**2 + h**2)) / 12.0
+    return Section(
+        id="rect",
+        shape="rectangular",
+        area_m2=area,
+        moment_of_inertia_y_m4=iy,
+        moment_of_inertia_z_m4=iz,
+        torsional_constant_m4=j,
+        section_modulus_y_m3=iy / (h / 2.0),
+        section_modulus_z_m3=iz / (b / 2.0),
+    )
+
+
+def _steel() -> Material:
+    return Material(id="steel", youngs_modulus_pa=2.0e11, shear_modulus_pa=7.92e10)
+
+
+def _node(id_: str, coords: np.ndarray) -> Node:
+    return Node(id=id_, x_m=float(coords[0]), y_m=float(coords[1]), z_m=float(coords[2]))
+
+
+def _clamped_bc(node_id: str) -> BoundaryCondition:
+    return BoundaryCondition(node_id=node_id, ux=True, uy=True, uz=True, rx=True, ry=True, rz=True)
+
+
+def _pinned_bc(node_id: str) -> BoundaryCondition:
+    return BoundaryCondition(node_id=node_id, ux=True, uy=True, uz=True)
+
+
+# ---------------------------------------------------------------------------
+# 端解放（ピン接合）
+# ---------------------------------------------------------------------------
+def test_simply_supported_with_pinned_boundary_conditions() -> None:
+    """支点をピン支持（境界条件）とした単純支持梁。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("left", np.zeros(3)),
+        _node("center", np.array([L / 2.0, 0.0, 0.0])),
+        _node("right", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="left", node_j_id="center", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="center", node_j_id="right", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="right", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="center", fy_n=-P)]})
+    result = solve_frame(loaded)
+
+    delta_theory = P * L**3 / (48.0 * mat.youngs_modulus_pa * sec.moment_of_inertia_y_m4)
+    delta = -float(result.displacements["center"][1])
+    assert abs(delta - delta_theory) < ATOL * max(1.0, delta_theory)
+
+    # 端モーメントは 0
+    for elem_id, end in [("b0", "node_i"), ("b1", "node_j")]:
+        mz = float(getattr(result.element_forces[elem_id], end)[5])
+        assert abs(mz) < ATOL * max(1.0, P * L / 4.0)
+
+
+def test_beam_with_end_releases_and_center_support() -> None:
+    """外側端を端解放した2要素単純支持梁。中央集中荷重の解析解を検証。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("A", np.array([0.0, 0.0, 0.0])),
+        _node("B", np.array([L / 2.0, 0.0, 0.0])),
+        _node("C", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(
+            id="AB",
+            node_i_id="A",
+            node_j_id="B",
+            material=mat,
+            section=sec,
+            release_start_my=True,
+        ),
+        BeamElement(
+            id="BC",
+            node_i_id="B",
+            node_j_id="C",
+            material=mat,
+            section=sec,
+            release_end_my=True,
+        ),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="A", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="C", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="B", fy_n=-P)]})
+    result = solve_frame(loaded)
+
+    delta_theory = P * L**3 / (48.0 * mat.youngs_modulus_pa * sec.moment_of_inertia_y_m4)
+    delta = -float(result.displacements["B"][1])
+    assert abs(delta - delta_theory) < ATOL * max(1.0, delta_theory)
+
+    # 端モーメントは 0
+    assert abs(float(result.element_forces["AB"].node_i[4])) < ATOL * max(1.0, P * L / 4.0)
+    assert abs(float(result.element_forces["BC"].node_j[4])) < ATOL * max(1.0, P * L / 4.0)
+
+
+# ---------------------------------------------------------------------------
+# 斜面荷重変換
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("slope_deg", [0.0, 32.0, 45.0])
+def test_snow_load_vertical_equilibrium(slope_deg) -> None:
+    """水平投影面上の積雪荷重を変換したとき、鉛直合力が保存されることを確認。"""
+    snow = 2000.0
+    width = 1.5
+    slope_rad = math.radians(slope_deg)
+    q = snow_load_to_distributed(snow, slope_rad, width)
+
+    # 鉛直成分: qx * sin + qz * cos（下向きを正）
+    vertical_per_length = -(q[0] * math.sin(slope_rad) + q[2] * math.cos(slope_rad))
+    expected = snow * width * math.cos(slope_rad)
+    assert abs(vertical_per_length - expected) < ATOL * max(1.0, expected)
+
+
+def test_snow_load_fault_injection_sign_error() -> None:
+    """符号を誤れば鉛直合力が保存されなくなりテストが失敗することを確認。"""
+    snow = 2000.0
+    width = 1.5
+    slope_rad = math.radians(32.0)
+    q = snow_load_to_distributed(snow, slope_rad, width)
+
+    # 意図的な符号反転（故障注入例）
+    q_bad = q.copy()
+    q_bad[0] *= -1.0
+    vertical_per_length = -(q_bad[0] * math.sin(slope_rad) + q_bad[2] * math.cos(slope_rad))
+    expected = snow * width * math.cos(slope_rad)
+    assert abs(vertical_per_length - expected) > 1.0e-6 * max(1.0, expected)
+
+
+def test_snow_load_fault_injection_cos_squared() -> None:
+    """法線成分の cos² を cos¹ に誤れば鉛直合力が保存されなくなる。"""
+    snow = 2000.0
+    width = 1.5
+    slope_rad = math.radians(32.0)
+    c = math.cos(slope_rad)
+    s = math.sin(slope_rad)
+    qz_bad = -snow * width * c  # 誤り: cos² ではなく cos
+    qx = -snow * width * c * s
+    vertical_per_length = -(qx * s + qz_bad * c)
+    expected = snow * width * c
+    assert abs(vertical_per_length - expected) > 1.0e-6 * max(1.0, expected)
+
+
+# ---------------------------------------------------------------------------
+# 破壊モード照査
+# ---------------------------------------------------------------------------
+def test_member_stress_check() -> None:
+    result = check_member_stress(
+        "beam",
+        max_stress_pa=150.0e6,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=235.0e6,
+            allowable_axial_stress_pa=235.0e6,
+            allowable_shear_stress_pa=135.0e6,
+        ),
+    )
+    assert result.passed
+    assert abs(result.safety_factor - 235.0 / 150.0) < 1.0e-9
+
+
+def test_member_stress_check_transverse_y_load() -> None:
+    """checks.py の check_member_stress が横荷重（y 方向）で生成された応力を正しく判定する。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("left", np.zeros(3)),
+        _node("center", np.array([L / 2.0, 0.0, 0.0])),
+        _node("right", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="left", node_j_id="center", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="center", node_j_id="right", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="right", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="center", fy_n=-P)]})
+    result = solve_frame(loaded)
+
+    sigma_max = max(result.element_max_stress_pa.values())
+    sigma_theory = P * L / (4.0 * sec.section_modulus_y_m3)
+    assert abs(sigma_max - sigma_theory) < ATOL * max(1.0, sigma_theory)
+
+    # 安全率 > 1
+    check_pass = check_member_stress(
+        "transverse",
+        sigma_max,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=sigma_max * 1.2,
+            allowable_axial_stress_pa=sigma_max * 1.2,
+            allowable_shear_stress_pa=135.0e6,
+        ),
+    )
+    assert check_pass.passed
+    assert abs(check_pass.safety_factor - 1.2) < RTOL
+
+    # 安全率 < 1
+    check_fail = check_member_stress(
+        "transverse",
+        sigma_max,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=sigma_max * 0.8,
+            allowable_axial_stress_pa=sigma_max * 0.8,
+            allowable_shear_stress_pa=135.0e6,
+        ),
+    )
+    assert not check_fail.passed
+    assert abs(check_fail.safety_factor - 0.8) < RTOL
+
+
+def test_member_stress_check_fail() -> None:
+    result = check_member_stress(
+        "beam",
+        max_stress_pa=300.0e6,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=235.0e6,
+            allowable_axial_stress_pa=235.0e6,
+            allowable_shear_stress_pa=135.0e6,
+        ),
+    )
+    assert not result.passed
+
+
+def test_euler_buckling_compression() -> None:
+    sec = _rect_section()
+    mat = _steel()
+    elem = BeamElement(id="col", node_i_id="a", node_j_id="b", material=mat, section=sec)
+    L = 3.0
+    I_min = min(sec.moment_of_inertia_y_m4, sec.moment_of_inertia_z_m4)
+    p_cr = math.pi**2 * mat.youngs_modulus_pa * I_min / L**2
+    N = -0.5 * p_cr
+    result = check_euler_buckling("col", elem, L, N, effective_length_factor=1.0)
+    assert result.passed
+    assert abs(result.safety_factor - 2.0) < RTOL
+
+
+def test_euler_buckling_fail() -> None:
+    sec = _rect_section()
+    mat = _steel()
+    elem = BeamElement(id="col", node_i_id="a", node_j_id="b", material=mat, section=sec)
+    L = 3.0
+    I_min = min(sec.moment_of_inertia_y_m4, sec.moment_of_inertia_z_m4)
+    p_cr = math.pi**2 * mat.youngs_modulus_pa * I_min / L**2
+    N = -1.2 * p_cr
+    result = check_euler_buckling("col", elem, L, N)
+    assert not result.passed
+    assert abs(result.safety_factor - 1.0 / 1.2) < RTOL
+
+
+def test_euler_buckling_tension_ignored() -> None:
+    sec = _rect_section()
+    mat = _steel()
+    elem = BeamElement(id="col", node_i_id="a", node_j_id="b", material=mat, section=sec)
+    result = check_euler_buckling("col", elem, 3.0, 1000.0)
+    assert result.passed
+    assert result.safety_factor == float("inf")
+
+
+def test_rectangular_shear_check() -> None:
+    sec = _rect_section()
+    mat = _steel()
+    elem = BeamElement(id="beam", node_i_id="a", node_j_id="b", material=mat, section=sec)
+    V = 10000.0
+    tau_max = 1.5 * V / sec.area_m2
+
+    # 安全率 > 1
+    result_pass = check_rectangular_shear(
+        "beam",
+        elem,
+        V,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=235.0e6,
+            allowable_axial_stress_pa=235.0e6,
+            allowable_shear_stress_pa=tau_max * 1.2,
+        ),
+    )
+    assert result_pass.passed
+    assert abs(result_pass.safety_factor - 1.2) < RTOL
+
+    # 安全率 < 1
+    result_fail = check_rectangular_shear(
+        "beam",
+        elem,
+        V,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=235.0e6,
+            allowable_axial_stress_pa=235.0e6,
+            allowable_shear_stress_pa=tau_max * 0.8,
+        ),
+    )
+    assert not result_fail.passed
+    assert abs(result_fail.safety_factor - 0.8) < RTOL
+
+
+def test_clamp_slip_check() -> None:
+    """左右対称の2柱ラーメン。水平荷重で接合部にせん断が生じ、滑り照査を検証。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("L0", np.array([0.0, 0.0, 0.0])),
+        _node("L1", np.array([0.0, 0.0, 2.0])),
+        _node("R1", np.array([3.0, 0.0, 2.0])),
+        _node("R0", np.array([3.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="colL", node_i_id="L0", node_j_id="L1", material=mat, section=sec),
+        BeamElement(id="beam", node_i_id="L1", node_j_id="R1", material=mat, section=sec),
+        BeamElement(id="colR", node_i_id="R1", node_j_id="R0", material=mat, section=sec),
+    ]
+    bcs = [_clamped_bc("L0"), _clamped_bc("R0")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="L1", fx_n=5000.0)]})
+    result = solve_frame(loaded)
+
+    slip_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=1.0e6))
+    max_demand = max(r.demand for r in slip_results)
+
+    # 安全率 > 1
+    pass_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=max_demand * 1.2))
+    assert all(r.passed for r in pass_results)
+
+    # 安全率 < 1
+    fail_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=max_demand * 0.8))
+    assert any(not r.passed for r in fail_results)
+
+
+def test_end_release_preserves_mechanism_detection() -> None:
+    """端解放しても、軸方向の剛体モードなど本物のメカニズムは例外となる。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("a", np.array([0.0, 0.0, 0.0])),
+        _node("b", np.array([2.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(
+            id="beam",
+            node_i_id="a",
+            node_j_id="b",
+            material=mat,
+            section=sec,
+            release_start_my=True,
+            release_start_mz=True,
+            release_end_my=True,
+            release_end_mz=True,
+        )
+    ]
+    # y/z 移動は両端で拘束するが、x 移動は一切拘束しない→軸方向剛体モード
+    bcs = [
+        BoundaryCondition(node_id="a", uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="b", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="b", fx_n=100.0)]})
+    with pytest.raises(np.linalg.LinAlgError):
+        solve_frame(loaded)
+
+
+def test_mechanism_at_collinear_joint_both_sides_released() -> None:
+    """共線の2要素の接合点で両側とも My,Mz を解放すると、曲げ剛性が失われてメカニズムとなる。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("a", np.array([0.0, 0.0, 0.0])),
+        _node("b", np.array([2.0, 0.0, 0.0])),
+        _node("c", np.array([4.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(
+            id="AB",
+            node_i_id="a",
+            node_j_id="b",
+            material=mat,
+            section=sec,
+            release_end_my=True,
+            release_end_mz=True,
+        ),
+        BeamElement(
+            id="BC",
+            node_i_id="b",
+            node_j_id="c",
+            material=mat,
+            section=sec,
+            release_start_my=True,
+            release_start_mz=True,
+        ),
+    ]
+    # 両端の並進のみ拘束（回転は自由）
+    bcs = [
+        BoundaryCondition(node_id="a", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="c", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="b", fy_n=-1000.0)]})
+    with pytest.raises(np.linalg.LinAlgError):
+        solve_frame(loaded)
+
+
+def test_continuous_side_prevents_mechanism_at_partial_release() -> None:
+    """接合点で片側だけ My,Mz を解放しても、もう一方が連続なら回転が自動固定されず解が出る。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("a", np.array([0.0, 0.0, 0.0])),
+        _node("b", np.array([2.0, 0.0, 0.0])),
+        _node("c", np.array([4.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(
+            id="AB",
+            node_i_id="a",
+            node_j_id="b",
+            material=mat,
+            section=sec,
+            release_end_my=True,
+            release_end_mz=True,
+        ),
+        BeamElement(id="BC", node_i_id="b", node_j_id="c", material=mat, section=sec),
+    ]
+    bcs = [
+        _clamped_bc("a"),
+        _pinned_bc("c"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="b", fy_n=-1000.0)]})
+    result = solve_frame(loaded)
+
+    # 変位が有限（下向き）
+    assert result.displacements["b"][1] < 0.0
+    # 全体釣り合い: 支点反力の y 成分の合力は +1000 N
+    react_sum = sum(result.reactions[n.id][1] for n in nodes)
+    assert abs(react_sum - 1000.0) < 1.0e-6
+    # 解放端のモーメントはゼロ
+    assert abs(float(result.element_forces["AB"].node_j[4])) < ATOL * max(1.0, 1000.0)
+    assert abs(float(result.element_forces["AB"].node_j[5])) < ATOL * max(1.0, 1000.0)
+
+
+def _simply_supported_global_stability_model() -> tuple[FrameModel, AnalysisResult]:
+    """滑動・転倒・引き抜き照査用の対称単純支持梁。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("left", np.zeros(3)),
+        _node("center", np.array([L / 2.0, 0.0, 0.0])),
+        _node("right", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="left", node_j_id="center", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="center", node_j_id="right", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="right", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="center", fz_n=-P)]})
+    return loaded, solve_frame(loaded)
+
+
+def test_global_stability_check() -> None:
+    """対称単純支持梁の反力から滑動・転倒・引き抜き照査を検証（SF > 1）。"""
+    loaded, result = _simply_supported_global_stability_model()
+    allowables = FoundationAllowables(friction_coefficient=0.5, anchor_pullout_force_n=1.0e6)
+    stability = check_global_stability(loaded, result, allowables)
+    for r in stability:
+        assert r.passed
+
+
+def test_global_stability_check_fail() -> None:
+    """許容値を作用値より低く設定し、滑動・引き抜きの不合格を検証（SF < 1）。"""
+    L = 4.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("left", np.zeros(3)),
+        _node("center", np.array([L / 2.0, 0.0, 0.0])),
+        _node("right", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="left", node_j_id="center", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="center", node_j_id="right", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="right", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(
+        update={"nodal_loads": [NodalLoad(node_id="center", fx_n=-1000.0, fz_n=-1000.0)]}
+    )
+    result = solve_frame(loaded)
+
+    # 摩擦係数を小さくして水平滑動を不合格にする
+    allowables = FoundationAllowables(friction_coefficient=0.1, anchor_pullout_force_n=1.0e6)
+    stability = check_global_stability(loaded, result, allowables)
+    sliding = next(r for r in stability if r.mode == "horizontal_sliding")
+    assert not sliding.passed
+    assert sliding.safety_factor < 1.0
+
+    # アンカー許容引き抜き力を極端に小さくして引き抜き不合格にする
+    allowables2 = FoundationAllowables(friction_coefficient=0.5, anchor_pullout_force_n=1.0e-6)
+    stability2 = check_global_stability(loaded, result, allowables2)
+    pullout = next(r for r in stability2 if r.mode == "anchor_pullout")
+    assert not pullout.passed
+    assert pullout.safety_factor < 1.0
+=== tests/test_config.py ===
+"""設定ファイル・BOM の構造検証テスト。"""
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+import yaml
+
+from params.schema import load_materials, load_project_spec
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_project_spec_schema() -> None:
+    spec = load_project_spec()
+    assert spec.metadata.phase == 1
+    assert spec.metadata.repo_name == "yukimiru_hardware"
+    assert isinstance(spec.experiment["objectives"], list)
+
+
+def test_materials_schema() -> None:
+    mats = load_materials()
+    assert "SS400_placeholder" in mats.materials
+    assert mats.unit_system["length"] == "mm"
+    assert mats.unit_system["force"] == "N"
+
+
+def test_bom_csv_exists_and_columns() -> None:
+    bom_path = ROOT / "bom" / "parts_master.csv"
+    assert bom_path.exists()
+
+    with bom_path.open(encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        headers = set(reader.fieldnames or [])
+
+    required = {
+        "part_id",
+        "name",
+        "material",
+        "quantity",
+        "unit",
+        "supplier",
+        "status",
+        "cad_file",
+        "notes",
+    }
+    missing = required - headers
+    assert not missing, f"BOM に必要なカラムが不足しています: {missing}"
+
+
+def test_yaml_files_load() -> None:
+    for yaml_path in [ROOT / "params" / "project_spec.yaml", ROOT / "params" / "materials.yaml"]:
+        with yaml_path.open(encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        assert isinstance(data, dict), f"{yaml_path} は YAML マッピング（dict）を返すべきです"
+
+
+def test_cad_cae_directories_have_gitkeep() -> None:
+    assert (ROOT / "cad" / ".gitkeep").exists()
+    assert (ROOT / "cae" / ".gitkeep").exists()

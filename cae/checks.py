@@ -159,7 +159,11 @@ def check_clamp_slip(
     result: AnalysisResult,
     allowables: JointAllowables,
 ) -> list[SafetyCheckResult]:
-    """各接合節点のクランプ滑り照査。"""
+    """各接合節点のクランプ滑り照査。
+
+    接合節点に作用する部材端部力の合力（全体座標、Z 成分を含む）を
+    滑り方向のせん断力として求める。
+    """
     coords = _node_coordinates(model)
     elem_by_node: dict[str, list[tuple[BeamElement, Literal["i", "j"]]]] = {
         n.id: [] for n in model.nodes
@@ -176,12 +180,13 @@ def check_clamp_slip(
         for elem, end in items:
             ef = result.element_forces[elem.id]
             f_local = np.array(ef.node_i if end == "i" else ef.node_j, dtype=float)
+            # f_local は節点が要素に作用する力としての符号 → 節点に作用する力は符号反転
             force_on_node_local = -f_local
             lambda_mat = _rotation_matrix_from_element(elem, coords)
             force_on_node_global = lambda_mat.T @ force_on_node_local[:3]
             shear_sum += force_on_node_global
 
-        shear_resultant = float(np.linalg.norm(shear_sum[:2]))
+        shear_resultant = float(np.linalg.norm(shear_sum))
         sf = allowables.allowable_slip_force_n / shear_resultant if shear_resultant > 0.0 else float("inf")
         results.append(
             SafetyCheckResult(
@@ -192,10 +197,43 @@ def check_clamp_slip(
                 demand=shear_resultant,
                 capacity=allowables.allowable_slip_force_n,
                 unit="N",
-                detail="接合節点水平面内せん断力合力",
+                detail="接合節点の3成分せん断力合力",
             )
         )
     return results
+
+
+def _global_external_force_and_moment(model: FrameModel) -> tuple[np.ndarray, np.ndarray]:
+    """節点荷重と分布荷重から全体座標系の合力と原点まわりの合力モーメントを求める。"""
+    coords = _node_coordinates(model)
+    ext_force = np.zeros(3, dtype=float)
+    ext_moment = np.zeros(3, dtype=float)
+
+    for nl in model.nodal_loads:
+        f = np.array([nl.fx_n, nl.fy_n, nl.fz_n], dtype=float)
+        m = np.array([nl.mx_nm, nl.my_nm, nl.mz_nm], dtype=float)
+        r = coords[nl.node_id]
+        ext_force += f
+        ext_moment += m + np.cross(r, f)
+
+    for dl in model.distributed_loads:
+        for elem in model.elements:
+            if elem.id != dl.element_id:
+                continue
+            r_i = coords[elem.node_i_id]
+            r_j = coords[elem.node_j_id]
+            L = float(np.linalg.norm(r_j - r_i))
+            q_vec = np.array([dl.qx_n_m, dl.qy_n_m, dl.qz_n_m], dtype=float)
+            if dl.coordinate_system == "local":
+                lambda_mat = _rotation_matrix_from_element(elem, coords)
+                q_vec = lambda_mat.T @ q_vec
+            f_res = q_vec * L
+            r_c = (r_i + r_j) / 2.0
+            ext_force += f_res
+            ext_moment += np.cross(r_c, f_res) + dl.tx_nm_m * L * (r_j - r_i) / L
+            break
+
+    return ext_force, ext_moment
 
 
 def check_global_stability(
@@ -203,55 +241,58 @@ def check_global_stability(
     result: AnalysisResult,
     allowables: FoundationAllowables,
 ) -> list[SafetyCheckResult]:
-    """架台全体の転倒・水平滑動・アンカー引き抜き照査。"""
+    """架台全体の転倒・水平滑動・アンカー引き抜き照査（静力学ベース）。"""
     coords = _node_coordinates(model)
     support_reactions: list[tuple[str, np.ndarray, np.ndarray]] = []
-    react_force = np.zeros(3, dtype=float)
-    react_moment = np.zeros(3, dtype=float)
-
     for bc in model.boundary_conditions:
         r = coords[bc.node_id]
         react = np.array(result.reactions[bc.node_id], dtype=float)
         support_reactions.append((bc.node_id, r, react))
-        react_force += react[:3]
-        react_moment += react[3:] + np.cross(r, react[:3])
 
-    # 外力（節点荷重・分布荷重は合力・作用重心で集計）
-    ext_force = np.zeros(3, dtype=float)
-    ext_moment = np.zeros(3, dtype=float)
-    for nl in model.nodal_loads:
-        f = np.array([nl.fx_n, nl.fy_n, nl.fz_n], dtype=float)
-        m = np.array([nl.mx_nm, nl.my_nm, nl.mz_nm], dtype=float)
-        r = coords[nl.node_id]
-        ext_force += f
-        ext_moment += m + np.cross(r, f)
-    for dl in model.distributed_loads:
-        for elem in model.elements:
-            if elem.id == dl.element_id:
-                r_i = coords[elem.node_i_id]
-                r_j = coords[elem.node_j_id]
-                L = float(np.linalg.norm(r_j - r_i))
-                q_vec = np.array([dl.qx_n_m, dl.qy_n_m, dl.qz_n_m], dtype=float)
-                f_res = q_vec * L
-                r_c = (r_i + r_j) / 2.0
-                ext_force += f_res
-                ext_moment += np.cross(r_c, f_res)
-                break
+    ext_force, ext_moment = _global_external_force_and_moment(model)
 
-    # 水平滑動
+    # 水平滑動: 水平外力に対する摩擦抵抗力
     horizontal = float(np.linalg.norm(ext_force[:2]))
-    vertical_down = max(0.0, -react_force[2])
-    friction_capacity = allowables.friction_coefficient * vertical_down
+    # 支点反力（上向きを正）の大きさ = 基礎に押し付ける鉛直下向き力
+    foundation_downward = sum(max(0.0, float(react[2])) for _node_id, _r, react in support_reactions)
+    friction_capacity = allowables.friction_coefficient * foundation_downward
     sf_slide = friction_capacity / horizontal if horizontal > 0.0 else float("inf")
 
-    # 転倒（外力モーメントを反力モーメントで抵抗）
-    overturning_moment = float(np.linalg.norm(ext_moment[:2]))
-    stabilizing_moment = float(np.linalg.norm(react_moment[:2]))
-    sf_overturn = stabilizing_moment / overturning_moment if overturning_moment > 0.0 else float("inf")
+    # 転倒: 各支点を回転軸候補とし、最小安全率を採用する
+    sf_overturn = float("inf")
+    overturning_demand = 0.0
+    stabilizing_capacity = 0.0
+    if len(support_reactions) >= 1:
+        for pivot_id, pivot_r, _pivot_react in support_reactions:
+            # 回転軸は支点を通る水平軸（x 軸・y 軸）
+            for axis in (0, 1):
+                # 外力モーメントの当該軸成分
+                overturning = abs(float(ext_moment[axis] - np.cross(pivot_r, ext_force)[axis]))
+                # 他の支点の鉛直反力による安定モーメント
+                stabilizing = 0.0
+                for node_id, r, react in support_reactions:
+                    if node_id == pivot_id:
+                        continue
+                    arm = r - pivot_r
+                    vertical_react = float(react[2])
+                    if axis == 0:
+                        stabilizing += abs(vertical_react * arm[1])
+                    else:
+                        stabilizing += abs(vertical_react * arm[0])
+                if overturning > 1.0e-12:
+                    sf = stabilizing / overturning
+                    # 数値誤差で 1.0 付近が 0.999... になるのを防ぐ
+                    if abs(sf - 1.0) < 1.0e-12:
+                        sf = 1.0
+                    if sf < sf_overturn:
+                        sf_overturn = sf
+                        overturning_demand = overturning
+                        stabilizing_capacity = stabilizing
 
     anchor_results: list[SafetyCheckResult] = []
     for node_id, _r, react in support_reactions:
-        pullout = max(0.0, react[2])
+        # 引き抜き: 支点反力が下向き（-Z）のとき、アンカーに引き抜き力が作用
+        pullout = max(0.0, -float(react[2]))
         sf_pull = allowables.anchor_pullout_force_n / pullout if pullout > 0.0 else float("inf")
         anchor_results.append(
             SafetyCheckResult(
@@ -262,7 +303,7 @@ def check_global_stability(
                 demand=pullout,
                 capacity=allowables.anchor_pullout_force_n,
                 unit="N",
-                detail="支点の鉛直反力（引き抜き方向を正）",
+                detail="支点の鉛直反力（上向きを引き抜き力として評価）",
             )
         )
 
@@ -275,17 +316,17 @@ def check_global_stability(
             demand=horizontal,
             capacity=friction_capacity,
             unit="N",
-            detail="μ Σ|Rz_down| / √(ΣFx² + ΣFy²)",
+            detail="μ Σ max(0, -Rz) / √(Fx² + Fy²)",
         ),
         SafetyCheckResult(
             mode="overturning",
             target_id="global",
             passed=sf_overturn >= 1.0,
             safety_factor=sf_overturn,
-            demand=overturning_moment,
-            capacity=stabilizing_moment,
+            demand=overturning_demand,
+            capacity=stabilizing_capacity,
             unit="N·m",
-            detail="外力モーメントに対する支点反力モーメント",
+            detail="支点周りの転倒モーメントと安定モーメントの比（最小値）",
         ),
         *anchor_results,
     ]

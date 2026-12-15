@@ -50,6 +50,15 @@ class Section(BaseModel):
             raise ValueError("section_modulus_z_m3 または extreme_fiber_y_m のいずれかを指定してください")
         return self
 
+    @model_validator(mode="after")
+    def _check_circular_equal_moduli(self) -> "Section":
+        if self.shape == "circular":
+            wy = self.effective_section_modulus_y_m3()
+            wz = self.effective_section_modulus_z_m3()
+            if abs(wy - wz) > 1.0e-12 * max(abs(wy), abs(wz), 1.0):
+                raise ValueError("円形断面では y 軸と z 軸の曲げ断面係数が等しくなければなりません")
+        return self
+
     def effective_section_modulus_y_m3(self) -> float:
         if self.section_modulus_y_m3 is not None:
             return self.section_modulus_y_m3

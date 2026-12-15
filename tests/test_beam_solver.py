@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 import pytest
+from scipy.optimize import minimize_scalar
 
 from cae.models import (
     BeamElement,
@@ -20,7 +21,7 @@ from cae.solver import solve_frame
 
 RTOL = 1.0e-10
 ATOL = 1.0e-10
-EQ_TOL = 1.0e-6
+EQ_TOL = 1.0e-10
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +95,24 @@ def _spec_steel() -> Material:
     return Material(id="steel_spec", youngs_modulus_pa=205.0e9, shear_modulus_pa=79.2e9)
 
 
+def _square_section(side_m: float) -> Section:
+    """正方形断面。"""
+    area = side_m * side_m
+    i = side_m**4 / 12.0
+    j = (side_m**4) / 6.0  # 正方形のねじり定数（概算）
+    z = i / (side_m / 2.0)
+    return Section(
+        id="square",
+        shape="rectangular",
+        area_m2=area,
+        moment_of_inertia_y_m4=i,
+        moment_of_inertia_z_m4=i,
+        torsional_constant_m4=j,
+        section_modulus_y_m3=z,
+        section_modulus_z_m3=z,
+    )
+
+
 def _node(id_: str, coords: np.ndarray) -> Node:
     return Node(id=id_, x_m=float(coords[0]), y_m=float(coords[1]), z_m=float(coords[2]))
 
@@ -112,6 +131,33 @@ def _rot_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
     a = a / np.linalg.norm(a)
     K = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
     return np.eye(3) + math.sin(angle) * K + (1.0 - math.cos(angle)) * (K @ K)
+
+
+def _rotation_matrix_independent(e_x: np.ndarray, roll_rad: float) -> np.ndarray:
+    """solver._rotation_matrix と独立に局所→全体回転行列を構築する。"""
+    e_x = np.asarray(e_x, dtype=float)
+    if abs(e_x[2]) > 1.0 - 1.0e-6:
+        r = np.array([1.0, 0.0, 0.0])
+    else:
+        r = np.array([0.0, 0.0, 1.0])
+
+    e_y = r - np.dot(r, e_x) * e_x
+    norm = float(np.linalg.norm(e_y))
+    if norm < 1.0e-12:
+        r = np.array([1.0, 0.0, 0.0])
+        e_y = r - np.dot(r, e_x) * e_x
+        norm = float(np.linalg.norm(e_y))
+    e_y /= norm
+
+    e_z = np.cross(e_x, e_y)
+
+    if abs(roll_rad) > 0.0:
+        cy, sy = math.cos(roll_rad), math.sin(roll_rad)
+        e_y_rot = cy * e_y + sy * e_z
+        e_z_rot = -sy * e_y + cy * e_z
+        e_y, e_z = e_y_rot, e_z_rot
+
+    return np.vstack([e_x, e_y, e_z])
 
 
 def _build_cantilever(
@@ -185,12 +231,11 @@ def _assert_cantilever_result(
     """片持ち梁先端のたわみ・たわみ角・反力を解析解と比較する（任意方向・Iy≠Iz対応）。"""
     E = material.youngs_modulus_pa
     elem = next(e for e in model.elements if e.node_i_id == "fixed" or e.node_j_id == tip_id or e.node_j_id == "fixed")
-    from cae.solver import _rotation_matrix
 
     r_fixed = _node_coord(model, "fixed")
     r_tip = _node_coord(model, tip_id)
     e_x = (r_tip - r_fixed) / length_m
-    lam = _rotation_matrix(e_x, elem.roll_rad)
+    lam = _rotation_matrix_independent(e_x, elem.roll_rad)
 
     f_loc = lam @ load_vector
     qx, qy, qz = f_loc
@@ -228,8 +273,21 @@ def _assert_cantilever_result(
 
 
 def _check_global_equilibrium(model: FrameModel, result) -> None:
-    """外力と支点反力の釣り合いを検証（分布荷重は合力・作用重心で集計）。"""
+    """外力と支点反力の釣り合いを検証（分布荷重は合力・作用重心で集計）。
+
+    モーメントは外接箱中心を原点に平行移動して評価する（仕様 1.7）。
+    """
     coords = {n.id: n.coordinates() for n in model.nodes}
+    all_coords = np.vstack(list(coords.values()))
+    bbox_min = np.min(all_coords, axis=0)
+    bbox_max = np.max(all_coords, axis=0)
+    origin = (bbox_min + bbox_max) / 2.0
+    bbox_diag = float(np.linalg.norm(bbox_max - bbox_min))
+    if bbox_diag < 1.0e-12:
+        bbox_diag = 1.0
+
+    def _moment_about_center(r: np.ndarray, f: np.ndarray, m: np.ndarray) -> np.ndarray:
+        return m + np.cross(r - origin, f)
 
     f_ext = np.zeros(3, dtype=float)
     m_ext = np.zeros(3, dtype=float)
@@ -239,7 +297,7 @@ def _check_global_equilibrium(model: FrameModel, result) -> None:
         m = np.array([nl.mx_nm, nl.my_nm, nl.mz_nm], dtype=float)
         r = coords[nl.node_id]
         f_ext += f
-        m_ext += m + np.cross(r, f)
+        m_ext += _moment_about_center(r, f, m)
 
     for dl in model.distributed_loads:
         for e in model.elements:
@@ -252,7 +310,7 @@ def _check_global_equilibrium(model: FrameModel, result) -> None:
                 f_res = q_vec * L
                 r_c = (r_i + r_j) / 2.0
                 f_ext += f_res
-                m_ext += np.cross(r_c, f_res) + dl.tx_nm_m * L * e_x
+                m_ext += _moment_about_center(r_c, f_res, dl.tx_nm_m * L * e_x)
                 break
 
     f_react = np.zeros(3, dtype=float)
@@ -261,15 +319,10 @@ def _check_global_equilibrium(model: FrameModel, result) -> None:
         r = coords[bc.node_id]
         react = np.array(result.reactions[bc.node_id])
         f_react += react[:3]
-        m_react += react[3:] + np.cross(r, react[:3])
+        m_react += _moment_about_center(r, react[:3], react[3:])
 
     f_sum = f_ext + f_react
     m_sum = m_ext + m_react
-
-    all_coords = np.vstack(list(coords.values()))
-    bbox_diag = float(np.linalg.norm(np.max(all_coords, axis=0) - np.min(all_coords, axis=0)))
-    if bbox_diag < 1.0e-12:
-        bbox_diag = 1.0
 
     force_scale = max(1.0, float(np.linalg.norm(f_ext)))
     moment_scale = max(1.0, float(np.linalg.norm(m_ext)), force_scale * bbox_diag)
@@ -279,13 +332,13 @@ def _check_global_equilibrium(model: FrameModel, result) -> None:
 
 
 def _check_K_symmetry_and_pd(model: FrameModel, result) -> None:
-    """全体剛性マトリクスの対称性と縮約後の正定値性を確認する。"""
+    """全体剛性マトリクスの対称性と縮約後の正定値性を確認する（仕様 1.7）。"""
     K = np.array(result.global_stiffness)
-    norm_K = np.linalg.norm(K)
+    norm_K = float(np.linalg.norm(K, ord=np.inf))
     if norm_K > 0.0:
-        assert np.linalg.norm(K - K.T) / norm_K < 1.0e-10
+        assert float(np.linalg.norm(K - K.T, ord=np.inf)) / norm_K < 1.0e-12
     else:
-        assert np.linalg.norm(K - K.T) < 1.0e-10
+        assert float(np.linalg.norm(K - K.T, ord=np.inf)) < 1.0e-12
 
     node_index = model.node_index()
     fixed = np.zeros(K.shape[0], dtype=bool)
@@ -758,6 +811,102 @@ def test_portal_frame_inclined_beam() -> None:
     _check_residual(loaded, result)
 
 
+def test_portal_frame_gable_32deg() -> None:
+    """屋根勾配 32° の門型ラーメン。頂点荷重に対して左右支点反力が対称。"""
+    sec = _rect_section()
+    mat = _steel()
+    span = 6.0
+    half_span = span / 2.0
+    eave_height = 2.0
+    theta = math.radians(32.0)
+    rise = half_span * math.tan(theta)
+    apex_height = eave_height + rise
+    P = 2000.0
+    nodes = [
+        _node("L0", np.array([0.0, 0.0, 0.0])),
+        _node("L1", np.array([0.0, 0.0, eave_height])),
+        _node("apex", np.array([half_span, 0.0, apex_height])),
+        _node("R1", np.array([span, 0.0, eave_height])),
+        _node("R0", np.array([span, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="colL", node_i_id="L0", node_j_id="L1", material=mat, section=sec),
+        BeamElement(id="roofL", node_i_id="L1", node_j_id="apex", material=mat, section=sec),
+        BeamElement(id="roofR", node_i_id="apex", node_j_id="R1", material=mat, section=sec),
+        BeamElement(id="colR", node_i_id="R1", node_j_id="R0", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="L0", ux=True, uy=True, uz=True, rx=True, ry=True, rz=True),
+        BoundaryCondition(node_id="R0", ux=True, uy=True, uz=True, rx=True, ry=True, rz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="apex", fz_n=-P)])
+    result = solve_frame(loaded)
+
+    # 左右鉛直反力は対称で、合計が P
+    react_Lz = result.reactions["L0"][2]
+    react_Rz = result.reactions["R0"][2]
+    assert abs(react_Lz - react_Rz) < ATOL * max(1.0, P)
+    assert abs(react_Lz + react_Rz - P) < ATOL * max(1.0, P)
+
+    _check_global_equilibrium(loaded, result)
+    _check_K_symmetry_and_pd(loaded, result)
+    _check_residual(loaded, result)
+
+
+def test_cantilever_roll_sign_sensitivity() -> None:
+    """roll の符号を反転すると _assert_cantilever_result の解析解が合わなくなる。"""
+    L = 2.0
+    sec = _rect_section(iy_scale=2.0)
+    load = np.array([0.0, -1000.0, 0.0])
+    # 鉛直梁かつ roll=π/4 にすると、roll 符号で局所軸が異なり変位が変わる
+    model = _build_cantilever(length_m=L, direction=np.array([0.0, 0.0, 1.0]), section=sec, roll_rad=math.pi / 4.0)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-1000.0)])
+    result = solve_frame(loaded)
+    _assert_cantilever_result(result, loaded, "tip", load, L, loaded.elements[0].material)
+
+    # roll 符号を反転した仮想期待値を作ると、実際の変位と一致しない
+    elem = loaded.elements[0]
+    r_fixed = _node_coord(loaded, "fixed")
+    r_tip = _node_coord(loaded, "tip")
+    e_x = (r_tip - r_fixed) / L
+    lam_bad = _rotation_matrix_independent(e_x, -elem.roll_rad)
+    f_loc_bad = lam_bad @ load
+    E = elem.material.youngs_modulus_pa
+    Iy = elem.section.moment_of_inertia_y_m4
+    Iz = elem.section.moment_of_inertia_z_m4
+    u_loc_bad = np.array([
+        0.0,
+        f_loc_bad[1] * L**3 / (3.0 * E * Iz),
+        f_loc_bad[2] * L**3 / (3.0 * E * Iy),
+    ])
+    disp_theory_bad = lam_bad.T @ u_loc_bad
+    tip_disp = np.array(result.displacements["tip"][:3])
+    assert np.linalg.norm(tip_disp - disp_theory_bad) > 1.0e-6
+
+
+def test_rotation_matrix_vertical_threshold_inside() -> None:
+    """鉛直閾値（|e·Z| > 1-1e-6）内側では座標変換が破綻しない。"""
+    eps = 1.0e-7
+    e_z = np.array([0.0, 0.0, 1.0])
+    # ほぼ鉛直（内側）
+    e_x = _rot_matrix(np.array([0.0, 1.0, 0.0]), math.asin(1.0 - 1.0e-6 - eps)) @ e_z
+    lam = _rotation_matrix_independent(e_x, 0.0)
+    assert np.all(np.isfinite(lam))
+    assert abs(np.linalg.det(lam) - 1.0) < 1.0e-9
+
+
+def test_rotation_matrix_vertical_threshold_outside() -> None:
+    """鉛直閾値外側では通常の基準ベクトル選択が使われる。"""
+    eps = 1.0e-7
+    e_z = np.array([0.0, 0.0, 1.0])
+    # 閾値より離れた傾斜
+    e_x = _rot_matrix(np.array([0.0, 1.0, 0.0]), math.asin(1.0 - 1.0e-6 + eps)) @ e_z
+    lam = _rotation_matrix_independent(e_x, 0.0)
+    assert np.all(np.isfinite(lam))
+    assert abs(np.linalg.det(lam) - 1.0) < 1.0e-9
+
+
 # ---------------------------------------------------------------------------
 # 拘束不足・メカニズム
 # ---------------------------------------------------------------------------
@@ -771,6 +920,36 @@ def test_mechanism_exception() -> None:
     loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="b", fy_n=-100.0)])
     with pytest.raises(np.linalg.LinAlgError):
         solve_frame(loaded)
+
+
+def test_singular_stiffness_exception_class() -> None:
+    """拘束不足時は専用の SingularStiffnessError が送出される。"""
+    from cae.solver import SingularStiffnessError
+
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("a", np.zeros(3)), _node("b", np.array([1.0, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="a", node_j_id="b", material=mat, section=sec)]
+    bcs = [BoundaryCondition(node_id="a", ux=True, uy=True, uz=True)]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="b", fy_n=-100.0)])
+    with pytest.raises(SingularStiffnessError):
+        solve_frame(loaded)
+
+
+def test_circular_section_unequal_moduli_error() -> None:
+    """円形断面で y/z の断面係数が異なる場合は入力エラー。"""
+    with pytest.raises(ValueError):
+        Section(
+            id="bad",
+            shape="circular",
+            area_m2=1.0e-3,
+            moment_of_inertia_y_m4=1.0e-6,
+            moment_of_inertia_z_m4=1.0e-6,
+            torsional_constant_m4=2.0e-6,
+            section_modulus_y_m3=1.0e-4,
+            section_modulus_z_m3=2.0e-4,
+        )
 
 
 @pytest.mark.parametrize(("a", "b"), [(0.3, 1.7), (1.7, 0.3), (0.5, 1.5)])
@@ -812,3 +991,331 @@ def test_circular_section_stress() -> None:
     M = P * L
     sigma_theory = np.sqrt(M**2 + M**2) / sec.section_modulus_z_m3
     assert _relative_error(result.element_max_stress_pa["beam"], sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max() -> None:
+    """円形断面で y/z 両方向の等分布荷重を受ける単純支持梁。合成モーメントの内部最大を評価。"""
+    L = 4.0
+    qy = 1500.0
+    qz = 2000.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n4"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[
+            DistributedLoad(element_id=f"b{i}", qy_n_m=-qy, qz_n_m=-qz) for i in range(4)
+        ],
+    )
+    result = solve_frame(loaded)
+
+    # 中央の合成モーメント: M_y = qz L²/8, M_z = qy L²/8
+    My_center = qz * L * L / 8.0
+    Mz_center = qy * L * L / 8.0
+    M_comb = math.sqrt(My_center**2 + Mz_center**2)
+    sigma_theory = M_comb / sec.section_modulus_z_m3
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max_one_element() -> None:
+    """1要素の円形断面単純支持梁。端点モーメントがゼロなので内部極値点が必須。"""
+    L = 4.0
+    qy = 1500.0
+    qz = 2000.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node("left", np.zeros(3)), _node("right", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="left", node_j_id="right", material=mat, section=sec)]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("right"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id="beam", qy_n_m=-qy, qz_n_m=-qz)],
+    )
+    result = solve_frame(loaded)
+
+    My_center = qz * L * L / 8.0
+    Mz_center = qy * L * L / 8.0
+    M_comb = math.sqrt(My_center**2 + Mz_center**2)
+    sigma_theory = M_comb / sec.section_modulus_z_m3
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max_nonproportional() -> None:
+    """2要素の円形断面単純支持梁。要素ごとに y/z 荷重比が異なり、
+    合成曲げモーメント sqrt(My²+Mz²) の最大が要素内部に現れる。
+
+    期待値は solver の内部関数を使わず、断面力の解析式と scipy.optimize の
+    有界最適化で求める。
+    """
+    L = 4.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [
+        _node("n0", np.zeros(3)),
+        _node("n1", np.array([L / 2.0, 0.0, 0.0])),
+        _node("n2", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[
+            DistributedLoad(element_id="b0", qy_n_m=-2000.0, qz_n_m=-1000.0, coordinate_system="local"),
+            DistributedLoad(element_id="b1", qy_n_m=-2000.0, qz_n_m=-3000.0, coordinate_system="local"),
+        ],
+    )
+    result = solve_frame(loaded)
+
+    A = sec.area_m2
+    Z = sec.section_modulus_z_m3
+    Le = L / 2.0
+
+    for elem_id, qy, qz in [("b0", 2000.0, 1000.0), ("b1", 2000.0, 3000.0)]:
+        ef = result.element_forces[elem_id]
+        fj = np.array(ef.node_j)
+
+        # 分布荷重はモデル入力で負向き（-qy, -qz）なので、解析式にもその符号を入れる
+        qy_loc = -qy
+        qz_loc = -qz
+
+        def _My(s: float) -> float:
+            return -fj[4] + fj[2] * s + 0.5 * qz_loc * s * s
+
+        def _Mz(s: float) -> float:
+            return -fj[5] - fj[1] * s - 0.5 * qy_loc * s * s
+
+        def _sigma(x: float) -> float:
+            s = Le - x
+            return abs(-float(ef.node_i[0])) / A + math.sqrt(_My(s) ** 2 + _Mz(s) ** 2) / Z
+
+        res = minimize_scalar(lambda x: -_sigma(x), bounds=(0.0, Le), method="bounded")
+        sigma_expected = max(_sigma(0.0), _sigma(Le), _sigma(float(res.x)))
+        sigma_solver = result.element_max_stress_pa[elem_id]
+        assert _relative_error(sigma_solver, sigma_expected) < RTOL
+
+
+def test_rectangular_internal_max_with_axial_qx() -> None:
+    """正方形断面単純支持梁で軸方向等分布荷重と横荷重が同時作用する場合の内部最大応力。"""
+    L = 2.0
+    b = 0.1
+    qx = -30000.0
+    qy = -1000.0
+    sec = _square_section(b)
+    mat = _steel()
+    nodes = [_node("i", np.zeros(3)), _node("j", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="i", node_j_id="j", material=mat, section=sec)]
+    # 軸方向等分布荷重を入れたとき、j 端の軸方向は自由にしておく（単純支持）
+    bcs = [
+        BoundaryCondition(node_id="i", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="j", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id="beam", qx_n_m=qx, qy_n_m=qy, coordinate_system="local")],
+    )
+    result = solve_frame(loaded)
+
+    A = b * b
+    Z = b**3 / 6.0
+    xs = np.linspace(0.0, L, 10001)
+    sigma_dense = max(
+        abs(qx * (L - x)) / A + abs(qy / 2.0 * x * (L - x)) / Z for x in xs
+    )
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_dense) < RTOL
+    # 手計算で最大点 x=0.5、値 6.75 MPa
+    assert _relative_error(result.element_max_stress_pa["beam"], 6.75e6) < RTOL
+
+
+def test_circular_internal_max_with_axial_qx() -> None:
+    """円形断面単純支持梁で軸方向等分布荷重と横荷重が同時作用する場合の内部最大応力。"""
+    L = 2.0
+    r = 0.05
+    qx = -40000.0
+    qy = -1000.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node("i", np.zeros(3)), _node("j", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="i", node_j_id="j", material=mat, section=sec)]
+    bcs = [
+        BoundaryCondition(node_id="i", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="j", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id="beam", qx_n_m=qx, qy_n_m=qy, coordinate_system="local")],
+    )
+    result = solve_frame(loaded)
+
+    A = math.pi * r * r
+    Z = math.pi * r**3 / 4.0
+    xs = np.linspace(0.0, L, 10001)
+    sigma_dense = max(
+        abs(qx * (L - x)) / A + abs(qy / 2.0 * x * (L - x)) / Z for x in xs
+    )
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_dense) < RTOL
+    # 手計算値: N(0.5)=60 kN, M(0.5)=375 N·m → 11.4591559 MPa
+    sigma_hand = 60000.0 / A + 375.0 / Z
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_hand) < RTOL
+
+
+# ---------------------------------------------------------------------------
+# 内部曲げモーメント・応力の符号と分布（My/Mz 公式検証用）
+# ---------------------------------------------------------------------------
+def _simply_supported_beam_z_load_stress() -> tuple[FrameModel, float]:
+    """単純支持梁、中央 z 方向集中荷重。局所 y 方向→Mz、最大曲げ応力 = P L / (4 Zz)。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 2.0, 0.0, 0.0])) for i in range(3)]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="n1", fz_n=-P)])
+    sigma_theory = P * L / (4.0 * sec.section_modulus_z_m3)
+    return loaded, sigma_theory
+
+
+def _fixed_fixed_beam_z_load_stress() -> tuple[FrameModel, float]:
+    """両端固定梁、全長 z 方向等分布荷重。局所 y 方向→Mz、最大曲げ応力 = q L² / (12 Zz)。"""
+    L = 4.0
+    q = 2000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [_clamped_bc("n0"), _clamped_bc("n4")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model, distributed_loads=[DistributedLoad(element_id=f"b{i}", qz_n_m=-q) for i in range(4)]
+    )
+    sigma_theory = q * L * L / (12.0 * sec.section_modulus_z_m3)
+    return loaded, sigma_theory
+
+
+def _cantilever_j_fixed_z_load_stress() -> tuple[FrameModel, float]:
+    """固定端が j 側の片持ち梁、先端 i に z 方向集中荷重。局所 y 方向→Mz、最大曲げ応力 = P L / Zz。"""
+    L = 2.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("tip", np.zeros(3)), _node("fixed", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="tip", node_j_id="fixed", material=mat, section=sec)]
+    bcs = [_clamped_bc("fixed")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fz_n=-P)])
+    sigma_theory = P * L / sec.section_modulus_z_m3
+    return loaded, sigma_theory
+
+
+@pytest.mark.parametrize(
+    "model_factory",
+    [_simply_supported_beam_z_load_stress, _fixed_fixed_beam_z_load_stress, _cantilever_j_fixed_z_load_stress],
+)
+def test_internal_moment_my_z_load_cases(model_factory) -> None:
+    """z 方向荷重（z 軸回り曲げ Mz）の内部最大応力を検証。"""
+    loaded, sigma_theory = model_factory()
+    result = solve_frame(loaded)
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def _simply_supported_beam_y_load_stress() -> tuple[FrameModel, float]:
+    """単純支持梁、中央 y 方向集中荷重。局所 -z 方向→My、最大曲げ応力 = P L / (4 Zy)。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 2.0, 0.0, 0.0])) for i in range(3)]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="n1", fy_n=-P)])
+    sigma_theory = P * L / (4.0 * sec.section_modulus_y_m3)
+    return loaded, sigma_theory
+
+
+def _fixed_fixed_beam_y_load_stress() -> tuple[FrameModel, float]:
+    """両端固定梁、全長 y 方向等分布荷重。局所 -z 方向→My、最大曲げ応力 = q L² / (12 Zy)。"""
+    L = 4.0
+    q = 2000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [_clamped_bc("n0"), _clamped_bc("n4")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model, distributed_loads=[DistributedLoad(element_id=f"b{i}", qy_n_m=-q) for i in range(4)]
+    )
+    sigma_theory = q * L * L / (12.0 * sec.section_modulus_y_m3)
+    return loaded, sigma_theory
+
+
+def _cantilever_j_fixed_y_load_stress() -> tuple[FrameModel, float]:
+    """固定端が j 側の片持ち梁、先端 i に y 方向集中荷重。局所 -z 方向→My、最大曲げ応力 = P L / Zy。"""
+    L = 2.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("tip", np.zeros(3)), _node("fixed", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="tip", node_j_id="fixed", material=mat, section=sec)]
+    bcs = [_clamped_bc("fixed")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-P)])
+    sigma_theory = P * L / sec.section_modulus_y_m3
+    return loaded, sigma_theory
+
+
+@pytest.mark.parametrize(
+    "model_factory",
+    [_simply_supported_beam_y_load_stress, _fixed_fixed_beam_y_load_stress, _cantilever_j_fixed_y_load_stress],
+)
+def test_internal_moment_mz_y_load_cases(model_factory) -> None:
+    """y 方向荷重（y 軸回り曲げ My）の内部最大応力を検証。"""
+    loaded, sigma_theory = model_factory()
+    result = solve_frame(loaded)
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
