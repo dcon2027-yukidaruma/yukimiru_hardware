@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.optimize import minimize_scalar
 
 from .models import (
     AnalysisResult,
@@ -257,37 +258,114 @@ def _max_normal_stress(
     q_local: np.ndarray,
     length_m: float,
 ) -> float:
-    """要素内の最大法線応力 [Pa] を返す。"""
+    """要素内の最大法線応力 [Pa] を返す（仕様 1.5）。"""
     A = section.area_m2
     Zy = section.effective_section_modulus_y_m3()
     Zz = section.effective_section_modulus_z_m3()
-
-    candidates = {0.0, length_m}
     qx, qy, qz, _tx = q_local
-    if abs(qy) > 1.0e-18:
-        x_crit = length_m + f_j[1] / qy
-        if 0.0 < x_crit < length_m:
-            candidates.add(x_crit)
-    if abs(qz) > 1.0e-18:
-        x_crit = length_m + f_j[2] / qz
-        if 0.0 < x_crit < length_m:
-            candidates.add(x_crit)
 
-    if section.shape == "circular":
-        candidates.update(_circular_combined_moment_critical_points(f_j, qy, qz, length_m))
+    if section.shape == "rectangular":
+        return _max_normal_stress_rectangular(
+            f_i, f_j, q_local, length_m, A, Zy, Zz
+        )
 
-    sigma_max = 0.0
-    for x_m in candidates:
+    # 円形断面
+    Z = Zz
+
+    def _sigma_circular(x_m: float) -> float:
         forces = _internal_forces_at(x_m, length_m, f_i, f_j, q_local)
         N = forces[0]
         My = forces[4]
         Mz = forces[5]
-        if section.shape == "circular":
-            sigma = abs(N) / A + np.sqrt(My * My + Mz * Mz) / Zz
-        else:
-            sigma = abs(N) / A + abs(My) / Zy + abs(Mz) / Zz
-        if sigma > sigma_max:
-            sigma_max = sigma
+        return abs(N) / A + np.sqrt(My * My + Mz * Mz) / Z
+
+    candidates: set[float] = {0.0, length_m}
+    candidates.update(_circular_combined_moment_critical_points(f_j, qy, qz, length_m))
+
+    if abs(qx) < 1.0e-18:
+        sigma_max = 0.0
+        for x_m in candidates:
+            sigma = _sigma_circular(x_m)
+            if sigma > sigma_max:
+                sigma_max = sigma
+        return float(sigma_max)
+
+    # qx != 0: |N| の折り目も候補に加え、1001 点サンプリング＋有界最適化
+    if abs(qx) > 1.0e-18:
+        x_n0 = -f_i[0] / qx
+        if 0.0 < x_n0 < length_m:
+            candidates.add(x_n0)
+
+    xs = np.linspace(0.0, length_m, 1001)
+    sigma_sample = np.array([_sigma_circular(float(x)) for x in xs])
+    sigma_max = float(np.max(sigma_sample))
+
+    sorted_candidates = sorted(candidates)
+    for k in range(len(sorted_candidates) - 1):
+        x0 = sorted_candidates[k]
+        x1 = sorted_candidates[k + 1]
+        if x1 - x0 < 1.0e-12:
+            continue
+        res = minimize_scalar(
+            lambda x: -_sigma_circular(float(x)),
+            bounds=(x0, x1),
+            method="bounded",
+        )
+        sigma_at_opt = _sigma_circular(float(res.x))
+        if sigma_at_opt > sigma_max:
+            sigma_max = sigma_at_opt
+
+    return float(sigma_max)
+
+
+def _max_normal_stress_rectangular(
+    f_i: np.ndarray,
+    f_j: np.ndarray,
+    q_local: np.ndarray,
+    length_m: float,
+    area_m2: float,
+    Zy: float,
+    Zz: float,
+) -> float:
+    """矩形断面: 8通りの符号の組について両端と2次式の頂点を評価する。"""
+    qx, qy, qz, _tx = q_local
+    L = length_m
+    L2 = L * L
+
+    # N(x) = n0 + n1*x
+    n0 = -f_i[0]
+    n1 = -qx
+
+    # My(x) = a0 + a1*x + a2*x^2
+    a0 = -f_j[4] + f_j[2] * L + 0.5 * qz * L2
+    a1 = -f_j[2] - qz * L
+    a2 = 0.5 * qz
+
+    # Mz(x) = b0 + b1*x + b2*x^2
+    b0 = -f_j[5] - f_j[1] * L - 0.5 * qy * L2
+    b1 = f_j[1] + qy * L
+    b2 = -0.5 * qy
+
+    sigma_max = 0.0
+    for sN in (1.0, -1.0):
+        for sMy in (1.0, -1.0):
+            for sMz in (1.0, -1.0):
+                c0 = sN * n0 / area_m2 + sMy * a0 / Zy + sMz * b0 / Zz
+                c1 = sN * n1 / area_m2 + sMy * a1 / Zy + sMz * b1 / Zz
+                c2 = sMy * a2 / Zy + sMz * b2 / Zz
+
+                for x_m in (0.0, L):
+                    sigma = abs(c0 + c1 * x_m + c2 * x_m * x_m)
+                    if sigma > sigma_max:
+                        sigma_max = sigma
+
+                if abs(c2) > 1.0e-18:
+                    x_v = -c1 / (2.0 * c2)
+                    if 0.0 < x_v < L:
+                        sigma = abs(c0 + c1 * x_v + c2 * x_v * x_v)
+                        if sigma > sigma_max:
+                            sigma_max = sigma
+
     return float(sigma_max)
 
 

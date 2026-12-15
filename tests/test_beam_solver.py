@@ -94,6 +94,24 @@ def _spec_steel() -> Material:
     return Material(id="steel_spec", youngs_modulus_pa=205.0e9, shear_modulus_pa=79.2e9)
 
 
+def _square_section(side_m: float) -> Section:
+    """正方形断面。"""
+    area = side_m * side_m
+    i = side_m**4 / 12.0
+    j = (side_m**4) / 6.0  # 正方形のねじり定数（概算）
+    z = i / (side_m / 2.0)
+    return Section(
+        id="square",
+        shape="rectangular",
+        area_m2=area,
+        moment_of_inertia_y_m4=i,
+        moment_of_inertia_z_m4=i,
+        torsional_constant_m4=j,
+        section_modulus_y_m3=z,
+        section_modulus_z_m3=z,
+    )
+
+
 def _node(id_: str, coords: np.ndarray) -> Node:
     return Node(id=id_, x_m=float(coords[0]), y_m=float(coords[1]), z_m=float(coords[2]))
 
@@ -920,6 +938,72 @@ def test_circular_biaxial_internal_max_nonproportional() -> None:
         )
         sigma_solver = result.element_max_stress_pa[elem_id]
         assert _relative_error(sigma_solver, sigma_dense) < 1.0e-3
+
+
+def test_rectangular_internal_max_with_axial_qx() -> None:
+    """正方形断面単純支持梁で軸方向等分布荷重と横荷重が同時作用する場合の内部最大応力。"""
+    L = 2.0
+    b = 0.1
+    qx = -30000.0
+    qy = -1000.0
+    sec = _square_section(b)
+    mat = _steel()
+    nodes = [_node("i", np.zeros(3)), _node("j", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="i", node_j_id="j", material=mat, section=sec)]
+    # 軸方向等分布荷重を入れたとき、j 端の軸方向は自由にしておく（単純支持）
+    bcs = [
+        BoundaryCondition(node_id="i", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="j", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id="beam", qx_n_m=qx, qy_n_m=qy, coordinate_system="local")],
+    )
+    result = solve_frame(loaded)
+
+    A = b * b
+    Z = b**3 / 6.0
+    xs = np.linspace(0.0, L, 10001)
+    sigma_dense = max(
+        abs(qx * (L - x)) / A + abs(qy / 2.0 * x * (L - x)) / Z for x in xs
+    )
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_dense) < RTOL
+    # 手計算で最大点 x=0.5、値 6.75 MPa
+    assert _relative_error(result.element_max_stress_pa["beam"], 6.75e6) < RTOL
+
+
+def test_circular_internal_max_with_axial_qx() -> None:
+    """円形断面単純支持梁で軸方向等分布荷重と横荷重が同時作用する場合の内部最大応力。"""
+    L = 2.0
+    r = 0.05
+    qx = -40000.0
+    qy = -1000.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node("i", np.zeros(3)), _node("j", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="i", node_j_id="j", material=mat, section=sec)]
+    bcs = [
+        BoundaryCondition(node_id="i", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="j", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id="beam", qx_n_m=qx, qy_n_m=qy, coordinate_system="local")],
+    )
+    result = solve_frame(loaded)
+
+    A = math.pi * r * r
+    Z = math.pi * r**3 / 4.0
+    xs = np.linspace(0.0, L, 10001)
+    sigma_dense = max(
+        abs(qx * (L - x)) / A + abs(qy / 2.0 * x * (L - x)) / Z for x in xs
+    )
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_dense) < RTOL
+    # 手計算値: N(0.5)=60 kN, M(0.5)=375 N·m → 11.4591559 MPa
+    sigma_hand = 60000.0 / A + 375.0 / Z
+    assert _relative_error(result.element_max_stress_pa["beam"], sigma_hand) < RTOL
 
 
 # ---------------------------------------------------------------------------
