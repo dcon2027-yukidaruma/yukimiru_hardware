@@ -74,6 +74,23 @@ class BeamElement(BaseModel):
     material: Material = Field(..., description="材料")
     section: Section = Field(..., description="断面")
     roll_rad: float = Field(default=0.0, description="断面ロール角 [rad]")
+    release_start_my: bool = Field(default=False, description="始端 y 軸回り曲げモーメント解放")
+    release_start_mz: bool = Field(default=False, description="始端 z 軸回り曲げモーメント解放")
+    release_end_my: bool = Field(default=False, description="終端 y 軸回り曲げモーメント解放")
+    release_end_mz: bool = Field(default=False, description="終端 z 軸回り曲げモーメント解放")
+
+    def released_local_dofs(self) -> list[int]:
+        """解放する局所回転自由度のインデックスを返す。"""
+        released = []
+        if self.release_start_my:
+            released.append(4)
+        if self.release_start_mz:
+            released.append(5)
+        if self.release_end_my:
+            released.append(10)
+        if self.release_end_mz:
+            released.append(11)
+        return released
 
 
 class BoundaryCondition(BaseModel):
