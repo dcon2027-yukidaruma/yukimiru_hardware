@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+INPUT=$(cat)
+BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+
+eval "$(echo "$INPUT" | python -c "
+import sys, json, shlex
+d = json.load(sys.stdin)
+tool = d.get('toolName', '')
+params = d.get('parameters', {}) or {}
+path = params.get('path', '') or ''
+cmd = params.get('command', '') or ''
+print(f'TOOL={shlex.quote(tool)}')
+print(f'TARGET_PATH={shlex.quote(path)}')
+print(f'CMD={shlex.quote(cmd)}')
+")"
+
+NORM_PATH=$(echo "$TARGET_PATH" | sed 's|\\|/|g; s|^\./||')
+
+deny() {
+  python -c "import json, sys; print(json.dumps({'cancel': True, 'errorMessage': sys.argv[1]}))" "$1"
+  exit 0
+}
+
+# 1. Critic ロック中 または critic/* ブランチ：全書き込み・コマンド実行を遮断
+if [ -f "artifacts/.critic_readonly" ] || [[ "$BRANCH" == critic/* ]]; then
+  case "$TOOL" in
+    write_to_file|replace_in_file|execute_command)
+      deny "HARNESS BLOCK: Critic role is strictly read-only."
+      ;;
+  esac
+fi
+
+# 2. Oracle ロール（oracle/* ブランチ）：tests/oracle/ と pyproject.toml 以外の編集を遮断
+if [[ "$BRANCH" == oracle/* ]]; then
+  case "$TOOL" in
+    write_to_file|replace_in_file)
+      if [[ "$NORM_PATH" != tests/oracle/* ]] && [[ "$NORM_PATH" != "pyproject.toml" ]]; then
+        deny "HARNESS BLOCK: Oracle role can only write to tests/oracle/ or pyproject.toml (attempted: $NORM_PATH)"
+      fi
+      ;;
+    execute_command)
+      if echo "$CMD" | grep -Eq '(>|>>|tee|sed\s+-i|mv|cp|rm|git\s+(checkout|restore|reset))\s+.*(cae/|cad/|params/|\.github/|\.clinerules/|\.cline/)'; then
+        deny "HARNESS BLOCK: Oracle role cannot modify cae/, cad/, params/, or rules via shell."
+      fi
+      ;;
+  esac
+fi
+
+# 3. Builder ロール（builder/* またはそれ以外の作業ブランチ）：保護パスの編集・コマンド書き換えを遮断
+if [[ "$BRANCH" != oracle/* ]] && [[ "$BRANCH" != critic/* ]]; then
+  PROTECTED_REGEX='^(tests/oracle/|scripts/|\.github/|\.clinerules/|\.cline/)'
+  case "$TOOL" in
+    write_to_file|replace_in_file)
+      if echo "$NORM_PATH" | grep -Eq "$PROTECTED_REGEX"; then
+        deny "HARNESS BLOCK: Builder role cannot modify protected path: $NORM_PATH"
+      fi
+      ;;
+    execute_command)
+      if echo "$CMD" | grep -Eq '(tests/oracle|scripts/|\.github/|\.clinerules/|\.cline/).*(>|>>|tee|sed|rm|mv|cp|chmod|attrib|icacls)|(>|>>|tee|sed\s+-i|rm|mv|cp|chmod|attrib|icacls).*(tests/oracle|scripts/|\.github/|\.clinerules/|\.cline/)'; then
+        deny "HARNESS BLOCK: Builder role cannot touch protected paths via shell command."
+      fi
+      ;;
+  esac
+fi
+
+echo '{"cancel": false}'
