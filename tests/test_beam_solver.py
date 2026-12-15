@@ -922,6 +922,36 @@ def test_mechanism_exception() -> None:
         solve_frame(loaded)
 
 
+def test_singular_stiffness_exception_class() -> None:
+    """拘束不足時は専用の SingularStiffnessError が送出される。"""
+    from cae.solver import SingularStiffnessError
+
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("a", np.zeros(3)), _node("b", np.array([1.0, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="a", node_j_id="b", material=mat, section=sec)]
+    bcs = [BoundaryCondition(node_id="a", ux=True, uy=True, uz=True)]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="b", fy_n=-100.0)])
+    with pytest.raises(SingularStiffnessError):
+        solve_frame(loaded)
+
+
+def test_circular_section_unequal_moduli_error() -> None:
+    """円形断面で y/z の断面係数が異なる場合は入力エラー。"""
+    with pytest.raises(ValueError):
+        Section(
+            id="bad",
+            shape="circular",
+            area_m2=1.0e-3,
+            moment_of_inertia_y_m4=1.0e-6,
+            moment_of_inertia_z_m4=1.0e-6,
+            torsional_constant_m4=2.0e-6,
+            section_modulus_y_m3=1.0e-4,
+            section_modulus_z_m3=2.0e-4,
+        )
+
+
 @pytest.mark.parametrize(("a", "b"), [(0.3, 1.7), (1.7, 0.3), (0.5, 1.5)])
 def test_pin_rotational_mechanism(a, b) -> None:
     """三点を結んだ直線上のピン支持骨格（中間点が面外へ変位可能なメカニズム）。"""
