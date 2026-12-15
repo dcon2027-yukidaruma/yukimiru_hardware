@@ -9,7 +9,6 @@ from .models import (
     BeamElement,
     ElementEndForces,
     FrameModel,
-    NodalLoad,
     Section,
 )
 

@@ -17,7 +17,7 @@ from cae.models import (
     Node,
     Section,
 )
-from cae.solver import _internal_forces_at, solve_frame
+from cae.solver import solve_frame
 
 RTOL = 1.0e-10
 ATOL = 1.0e-10
