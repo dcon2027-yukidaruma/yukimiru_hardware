@@ -2,7 +2,7 @@ name: Hardware CI (Phase1)
 
 on:
   push:
-    branches: [main, develop, 'feat/**']
+    branches: [main, develop, 'feat/**', 'oracle/**', 'builder/**', 'critic/**']
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
@@ -69,3 +69,49 @@ jobs:
         run: |
           echo "TODO: CAD/CAE artifact checks will be added when binary files are committed."
           echo "TODO: Add FreeCAD/OpenFOAM CLI validation steps in later phases."
+
+  role-integrity-gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce role-based path restrictions
+        shell: bash
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          echo "Branch: ${HEAD_REF}"
+          echo "Changed files:"
+          echo "${CHANGED_FILES}"
+
+          case "${HEAD_REF}" in
+            critic/*)
+              if [ -n "${CHANGED_FILES}" ]; then
+                echo "ERROR: Critic role is strictly read-only. Tracked files must not be modified."
+                exit 1
+              fi
+              ;;
+            oracle/*)
+              NON_ORACLE=$(echo "${CHANGED_FILES}" | grep -Ev '^(tests/oracle/|scripts/|docs/)' || true)
+              if [ -n "${NON_ORACLE}" ]; then
+                echo "ERROR: Oracle branch can only modify tests/oracle/, scripts/, or docs/:"
+                echo "${NON_ORACLE}"
+                exit 1
+              fi
+              ;;
+            *)
+              # builder/*, feat/*, fix/* などは oracle と scripts を変更禁止
+              PROTECTED=$(echo "${CHANGED_FILES}" | grep -E '^(tests/oracle/|scripts/)' || true)
+              if [ -n "${PROTECTED}" ]; then
+                echo "ERROR: Builder cannot modify protected paths (tests/oracle/, scripts/):"
+                echo "${PROTECTED}"
+                exit 1
+              fi
+              ;;
+          esac
