@@ -986,7 +986,7 @@ def _cantilever_j_fixed_z_load_stress() -> tuple[FrameModel, float]:
     [_simply_supported_beam_z_load_stress, _fixed_fixed_beam_z_load_stress, _cantilever_j_fixed_z_load_stress],
 )
 def test_internal_moment_my_z_load_cases(model_factory) -> None:
-    """z 方向荷重（y 軸回り曲げ My）の内部最大応力を検証。"""
+    """z 方向荷重（z 軸回り曲げ Mz）の内部最大応力を検証。"""
     loaded, sigma_theory = model_factory()
     result = solve_frame(loaded)
     sigma_max = max(result.element_max_stress_pa.values())
@@ -1054,7 +1054,7 @@ def _cantilever_j_fixed_y_load_stress() -> tuple[FrameModel, float]:
     [_simply_supported_beam_y_load_stress, _fixed_fixed_beam_y_load_stress, _cantilever_j_fixed_y_load_stress],
 )
 def test_internal_moment_mz_y_load_cases(model_factory) -> None:
-    """y 方向荷重（z 軸回り曲げ Mz）の内部最大応力を検証。"""
+    """y 方向荷重（y 軸回り曲げ My）の内部最大応力を検証。"""
     loaded, sigma_theory = model_factory()
     result = solve_frame(loaded)
     sigma_max = max(result.element_max_stress_pa.values())
