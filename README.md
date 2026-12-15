@@ -1,66 +1,118 @@
 # DCON2027 屋外模擬屋根実験装置（Phase1）
 
-DCON2027 に向けた「屋外模擬屋根実験装置」のハードウェア設計・検証用モノレポです。
+DCON2027 に向けた「屋外模擬屋根実験装置」のハードウェア設計・構造解析（CAE）・検証用モノレポです。
 
-現時点では **Phase1 の骨格（ディレクトリ構成・設定ファイル雛形・CI パイプライン・Google Drive 連携案内）** を構築しており、
-具体的な寸法・荷重数値、CAD/CAE の詳細ロジックは後続 Issue で確定・実装します。
+現在、**CAE 構造解析コア（3D オイラー・ベルヌーイ梁 FEM ソルバー・積雪荷重変換・断面力/応力/座屈/クランプ滑り照査）の実装およびオラクルテストによる検証**まで完了しており、コアエンジンの厳密監査（Critic 監査）と Phase 1 架台の設計確定・部品発注に向けた準備を進めています。
 
 ## ディレクトリ構成
 
 ```text
 .
 ├── README.md
-├── pyproject.toml              # Python パッケージ設定・依存関係
-├── params/                     # 設計パラメータ（YAML + Pydantic スキーマ）
-│   ├── project_spec.yaml       # プロジェクト・構造・荷重・公差の仮設定
-│   ├── materials.yaml          # 材料マスタ（仮）
+├── pyproject.toml              # Python パッケージ設定・依存関係（dev: pytest, ruff, mypy, hypothesis）
+├── params/                     # 設計パラメータ（YAML + Pydantic v2 スキーマ）
+│   ├── project_spec.yaml       # プロジェクト・構造・荷重・公差の設定
+│   ├── materials.yaml          # 材料マスタ
 │   └── schema.py               # YAML 検証スキーマ
-├── cad/                        # CAD ファイル格納用（現時点は空）
-│   └── .gitkeep
-├── cae/                        # CAE ファイル格納用（現時点は空）
-│   └── .gitkeep
+├── cad/                        # CAD ファイル格納用
+├── cae/                        # CAE 構造解析コア（FEM ソルバー・荷重変換・各種照査）
 ├── bom/                        # 部品表
 │   └── parts_master.csv
 ├── tests/                      # 自動テスト
-│   └── test_config.py
+│   ├── test_config.py          # YAML スキーマ・BOM 検証
+│   └── oracle/                 # 独立参照実装によるオラクルテスト（不変性・応力極値・積雪 7,680 パターン等）
 ├── docs/                       # ドキュメント
+│   ├── cae_pipeline_spec.md    # CAE パイプライン仕様書
 │   └── drive_bridge.md         # Google Drive 連携案内
 └── .github/workflows/
-    └── hardware-ci.yml         # CI パイプライン
+    └── hardware-ci.yml         # CI パイプライン（テスト・Linter・ロール別パス制限チェック）
+
 ```
 
 ## クイックスタート
 
 ```bash
-# 依存インストール
-python -m pip install -e .
+# 依存インストール（開発・テスト用依存を含む）
+python -m pip install -e ".[dev]"
 
-# 設定ファイルのスキーマ検証 + テスト実行
+# テスト実行
 pytest -q
+
+# オラクルテスト実行
+pytest tests/oracle -q
+
+# Linter
+python -m ruff check .
+
 ```
+
+## Phase 1 架台の設計方針
+
+架台組立製作図面集（Rev.6.2）の構造検討結果を受け、Phase 1 架台は以下の仕様（**代替案B**）で進めます。
+
+* **支持方式（中段 P3 の廃止・2点支持化）**: 既存の P6 筋交い位置では中段 P3 と 245 mm 離れて接合不能であるため、中段 P3 を削除し、前段・後段 P3 の 2 列による静定支持とする（将来の荷重センサ計測における反力解釈の単純化とコスト削減を両立）。
+* **垂木サイズアップ**: 中段 P3 なしでも許容曲げ応力度を満たすため、垂木を 45×45 から **2×4（38×89、せい 89 mm）** へ変更する。
+* **垂木と単管の接合補強**: 勾配 32.0° では摩擦のみで流れ方向荷重を保持できないため、垂木止めクランプ（TC01）は **固定型** を指定し、前段・後段 P3 水上側に **ズレ止めブロック** を追加する。全数発注前に 2×4 材への TC01 適合確認および 1 組の試組み載荷確認（流れ方向 1.0 kN・10 分間）を実施する。
 
 ## 設計パラメータについて
 
-- `params/project_spec.yaml` : 構造寸法・荷重・公差などの設計条件を管理します。
-  現時点では数値を `null` とし、後続 Issue で確定させます。
-- `params/materials.yaml` : 使用材料の物性値マスタです。
-  現時点では仮のプレースホルダー材種を置いています。
-- `params/schema.py` : 上記 YAML を読み込み Pydantic v2 で検証します。
+* `params/project_spec.yaml` : 構造寸法・荷重・公差などの設計条件を管理します。
+* `params/materials.yaml` : 使用材料の物性値マスタです。
+* `params/schema.py` : 上記 YAML を読み込み Pydantic v2 で検証します。
 
 ## CI / 検証
 
 GitHub Actions で以下を実行します。
 
-- `pytest` による自動テスト
-- YAML のスキーマ検証
-- BOM CSV の読み込み確認
+* `pytest` による自動テスト（設定検証・CAE 単体テスト・`tests/oracle/` オラクルテスト）
+* `ruff` による静的チェック
+* YAML のスキーマ検証・BOM CSV の読み込み確認
+* 作業ブランチ種別に応じたロール別パス制限チェック
 
 ## Google Drive 連携
 
 CAD/CAE 成果物の重いバイナリは Git 管理せず、Google Drive と連携することを想定しています。
-詳細は [`docs/drive_bridge.md`](docs/drive_bridge.md) を参照してください。
+詳細は [`docs/drive_bridge.md`](https://www.google.com/search?q=docs/drive_bridge.md) を参照してください。
+
+## 現在の進捗とロードマップ
+
+### 完了済み
+
+* リポジトリ骨格・YAML スキーマ・CI パイプライン構築
+* CAE コアエンジン（`cae/`）の実装（3D 梁 FEM・積雪荷重変換・断面力/最大応力・座屈・滑り・安定性照査）
+* 独立参照実装に基づくオラクルテスト（`tests/oracle/`）の整備・変異テストによる検出力確認・`main` マージ
+* Phase 1 架台の構造検討および支持方式の方針決定（代替案B）
+
+### 現在進行中
+
+* **CAE コアの Critic 監査およびバグ修正**: `docs/cae_pipeline_spec.md` と `cae/` 実装を突き合わせた厳密監査を行い、再現確認されたバグを修正して数値計算の土台を確定する。
+
+### 今後の展望
+
+1. **Phase 1 架台の設計確定・部品発注**
+* 代替案B（2×4 垂木・2点支持・ズレ止めブロック）の図面反映および `params/`・`bom/` 更新
+* 確定した CAE コアによる架台モデルの照合検証（応力・反力・想定ひずみレンジ確認）
+* TC01 の 2×4 適合確認・試組み載荷確認（1.0 kN）を経て部品発注
+
+
+2. **CAE パイプラインの E2E 実装（入力層・出力層）**
+* 入力層：`params/` YAML / CAD パラメータからの `FrameModel` 自動構築、自重・積雪・風荷重および組み合わせ荷重ケースの一括生成
+* 出力層：全部材・クランプの検定比集約、最弱部位の特定、**限界積雪深の逆算**および JSON / レポート出力 API
+* 入力〜判定まで一気通貫の E2E テスト整備
+
+
+3. **計測・推論システムとの統合**
+* 実機架台のセンサ計測値（距離・温湿度・ひずみ等）および画像推論（YOLO）による積雪深・荷重推定値と CAE 判定エンジンを連携し、リアルタイムな危険度評価パイプラインを構築する。
+
+
 
 ## ステータス
 
-- Phase: 1（構成・雛形作成）
-- Status: draft
+* Phase: 1（CAE コア検証・架台設計確定フェーズ）
+* Status: in-progress
+
+```
+
+ディレクトリ構成の `docs/cae_pipeline_spec.md` や `.github/workflows/hardware-ci.yml` の説明は、実ファイルのパスと食い違いがあれば合わせて微調整してそのまま上書きすればよい。
+
+```
