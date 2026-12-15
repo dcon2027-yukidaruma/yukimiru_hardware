@@ -812,3 +812,176 @@ def test_circular_section_stress() -> None:
     M = P * L
     sigma_theory = np.sqrt(M**2 + M**2) / sec.section_modulus_z_m3
     assert _relative_error(result.element_max_stress_pa["beam"], sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max() -> None:
+    """円形断面で y/z 両方向の等分布荷重を受ける単純支持梁。合成モーメントの内部最大を評価。"""
+    L = 4.0
+    qy = 1500.0
+    qz = 2000.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n4"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[
+            DistributedLoad(element_id=f"b{i}", qy_n_m=-qy, qz_n_m=-qz) for i in range(4)
+        ],
+    )
+    result = solve_frame(loaded)
+
+    # 中央の合成モーメント: M_y = qz L²/8, M_z = qy L²/8
+    My_center = qz * L * L / 8.0
+    Mz_center = qy * L * L / 8.0
+    M_comb = math.sqrt(My_center**2 + Mz_center**2)
+    sigma_theory = M_comb / sec.section_modulus_z_m3
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+# ---------------------------------------------------------------------------
+# 内部曲げモーメント・応力の符号と分布（My/Mz 公式検証用）
+# ---------------------------------------------------------------------------
+def _simply_supported_beam_z_load_stress() -> tuple[FrameModel, float]:
+    """単純支持梁、中央 z 方向集中荷重。局所 y 方向→Mz、最大曲げ応力 = P L / (4 Zz)。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 2.0, 0.0, 0.0])) for i in range(3)]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="n1", fz_n=-P)])
+    sigma_theory = P * L / (4.0 * sec.section_modulus_z_m3)
+    return loaded, sigma_theory
+
+
+def _fixed_fixed_beam_z_load_stress() -> tuple[FrameModel, float]:
+    """両端固定梁、全長 z 方向等分布荷重。局所 y 方向→Mz、最大曲げ応力 = q L² / (12 Zz)。"""
+    L = 4.0
+    q = 2000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [_clamped_bc("n0"), _clamped_bc("n4")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model, distributed_loads=[DistributedLoad(element_id=f"b{i}", qz_n_m=-q) for i in range(4)]
+    )
+    sigma_theory = q * L * L / (12.0 * sec.section_modulus_z_m3)
+    return loaded, sigma_theory
+
+
+def _cantilever_j_fixed_z_load_stress() -> tuple[FrameModel, float]:
+    """固定端が j 側の片持ち梁、先端 i に z 方向集中荷重。局所 y 方向→Mz、最大曲げ応力 = P L / Zz。"""
+    L = 2.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("tip", np.zeros(3)), _node("fixed", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="tip", node_j_id="fixed", material=mat, section=sec)]
+    bcs = [_clamped_bc("fixed")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fz_n=-P)])
+    sigma_theory = P * L / sec.section_modulus_z_m3
+    return loaded, sigma_theory
+
+
+@pytest.mark.parametrize(
+    "model_factory",
+    [_simply_supported_beam_z_load_stress, _fixed_fixed_beam_z_load_stress, _cantilever_j_fixed_z_load_stress],
+)
+def test_internal_moment_my_z_load_cases(model_factory) -> None:
+    """z 方向荷重（y 軸回り曲げ My）の内部最大応力を検証。"""
+    loaded, sigma_theory = model_factory()
+    result = solve_frame(loaded)
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def _simply_supported_beam_y_load_stress() -> tuple[FrameModel, float]:
+    """単純支持梁、中央 y 方向集中荷重。局所 -z 方向→My、最大曲げ応力 = P L / (4 Zy)。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 2.0, 0.0, 0.0])) for i in range(3)]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="n1", fy_n=-P)])
+    sigma_theory = P * L / (4.0 * sec.section_modulus_y_m3)
+    return loaded, sigma_theory
+
+
+def _fixed_fixed_beam_y_load_stress() -> tuple[FrameModel, float]:
+    """両端固定梁、全長 y 方向等分布荷重。局所 -z 方向→My、最大曲げ応力 = q L² / (12 Zy)。"""
+    L = 4.0
+    q = 2000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node(f"n{i}", np.array([L * i / 4.0, 0.0, 0.0])) for i in range(5)]
+    elements = [
+        BeamElement(id=f"b{i}", node_i_id=f"n{i}", node_j_id=f"n{i+1}", material=mat, section=sec)
+        for i in range(4)
+    ]
+    bcs = [_clamped_bc("n0"), _clamped_bc("n4")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model, distributed_loads=[DistributedLoad(element_id=f"b{i}", qy_n_m=-q) for i in range(4)]
+    )
+    sigma_theory = q * L * L / (12.0 * sec.section_modulus_y_m3)
+    return loaded, sigma_theory
+
+
+def _cantilever_j_fixed_y_load_stress() -> tuple[FrameModel, float]:
+    """固定端が j 側の片持ち梁、先端 i に y 方向集中荷重。局所 -z 方向→My、最大曲げ応力 = P L / Zy。"""
+    L = 2.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [_node("tip", np.zeros(3)), _node("fixed", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="tip", node_j_id="fixed", material=mat, section=sec)]
+    bcs = [_clamped_bc("fixed")]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(model, nodal_loads=[NodalLoad(node_id="tip", fy_n=-P)])
+    sigma_theory = P * L / sec.section_modulus_y_m3
+    return loaded, sigma_theory
+
+
+@pytest.mark.parametrize(
+    "model_factory",
+    [_simply_supported_beam_y_load_stress, _fixed_fixed_beam_y_load_stress, _cantilever_j_fixed_y_load_stress],
+)
+def test_internal_moment_mz_y_load_cases(model_factory) -> None:
+    """y 方向荷重（z 軸回り曲げ Mz）の内部最大応力を検証。"""
+    loaded, sigma_theory = model_factory()
+    result = solve_frame(loaded)
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL

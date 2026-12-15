@@ -212,6 +212,46 @@ def test_member_stress_check() -> None:
     assert abs(result.safety_factor - 235.0 / 150.0) < 1.0e-9
 
 
+def test_member_stress_check_transverse_y_load() -> None:
+    """checks.py の check_member_stress が横荷重（y 方向）で生成された応力を正しく判定する。"""
+    L = 4.0
+    P = 1000.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("left", np.zeros(3)),
+        _node("center", np.array([L / 2.0, 0.0, 0.0])),
+        _node("right", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="left", node_j_id="center", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="center", node_j_id="right", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="right", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="center", fy_n=-P)]})
+    result = solve_frame(loaded)
+
+    sigma_max = max(result.element_max_stress_pa.values())
+    sigma_theory = P * L / (4.0 * sec.section_modulus_y_m3)
+    assert abs(sigma_max - sigma_theory) < ATOL * max(1.0, sigma_theory)
+
+    check = check_member_stress(
+        "transverse",
+        sigma_max,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=sigma_max,
+            allowable_axial_stress_pa=sigma_max,
+            allowable_shear_stress_pa=135.0e6,
+        ),
+    )
+    assert check.passed
+    assert abs(check.safety_factor - 1.0) < RTOL
+
+
 def test_member_stress_check_fail() -> None:
     result = check_member_stress(
         "beam",
@@ -291,6 +331,38 @@ def test_clamp_slip_check() -> None:
     slip_results = check_clamp_slip(model, result, allowables)
     for r in slip_results:
         assert r.passed
+
+
+def test_end_release_preserves_mechanism_detection() -> None:
+    """端解放しても、軸方向の剛体モードなど本物のメカニズムは例外となる。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("a", np.array([0.0, 0.0, 0.0])),
+        _node("b", np.array([2.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(
+            id="beam",
+            node_i_id="a",
+            node_j_id="b",
+            material=mat,
+            section=sec,
+            release_start_my=True,
+            release_start_mz=True,
+            release_end_my=True,
+            release_end_mz=True,
+        )
+    ]
+    # y/z 移動は両端で拘束するが、x 移動は一切拘束しない→軸方向剛体モード
+    bcs = [
+        BoundaryCondition(node_id="a", uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="b", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="b", fx_n=100.0)]})
+    with pytest.raises(np.linalg.LinAlgError):
+        solve_frame(loaded)
 
 
 def test_global_stability_check() -> None:

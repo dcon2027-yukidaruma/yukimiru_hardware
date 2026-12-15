@@ -203,8 +203,42 @@ def _internal_forces_at(
     # 曲げモーメントは j 端を基準にして計算することで符号を含めて一貫性を保つ
     s = length_m - x_m
     Mz = -f_j[5] - f_j[1] * s - qy * s * s / 2.0
-    My = -f_j[4] - f_j[2] * s - qz * s * s / 2.0
+    My = -f_j[4] + f_j[2] * s + qz * s * s / 2.0
     return np.array([N, Vy, Vz, T, My, Mz], dtype=float)
+
+
+def _circular_combined_moment_critical_points(
+    f_j: np.ndarray,
+    qy: float,
+    qz: float,
+    length_m: float,
+) -> set[float]:
+    """円形断面の合成曲げモーメント M_cmb(s)=sqrt(My²+Mz²) の内部極値点を返す。
+
+    My(s) = -f_j[4] + f_j[2] s + qz s² / 2
+    Mz(s) = -f_j[5] - f_j[1] s - qy s² / 2
+    s = L - x, 0 <= s <= L
+    """
+    a0, a1, a2 = -f_j[4], f_j[2], qz / 2.0
+    b0, b1, b2 = -f_j[5], -f_j[1], -qy / 2.0
+
+    # d/ds (My² + Mz²) = 0 → 3次方程式
+    c0 = a0 * a1 + b0 * b1
+    c1 = 2.0 * a0 * a2 + a1 * a1 + 2.0 * b0 * b2 + b1 * b1
+    c2 = 3.0 * a1 * a2 + 3.0 * b1 * b2
+    c3 = 2.0 * a2 * a2 + 2.0 * b2 * b2
+
+    candidates: set[float] = set()
+    if abs(c3) < 1.0e-18 and abs(c2) < 1.0e-18 and abs(c1) < 1.0e-18:
+        return candidates
+
+    roots = np.roots([c3, c2, c1, c0])
+    for root in roots:
+        if np.isreal(root) or abs(root.imag) < 1.0e-9:
+            s = float(root.real)
+            if 0.0 < s < length_m:
+                candidates.add(length_m - s)
+    return candidates
 
 
 def _max_normal_stress(
@@ -229,6 +263,9 @@ def _max_normal_stress(
         x_crit = length_m + f_j[2] / qz
         if 0.0 < x_crit < length_m:
             candidates.add(x_crit)
+
+    if section.shape == "circular":
+        candidates.update(_circular_combined_moment_critical_points(f_j, qy, qz, length_m))
 
     sigma_max = 0.0
     for x_m in candidates:
