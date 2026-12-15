@@ -21,6 +21,7 @@ from cae.models import (
     AnalysisResult,
     BeamElement,
     BoundaryCondition,
+    DistributedLoad,
     FrameModel,
     Material,
     NodalLoad,
@@ -154,15 +155,55 @@ def test_beam_with_end_releases_and_center_support() -> None:
 # 斜面荷重変換
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("slope_deg", [0.0, 32.0, 45.0])
+def test_snow_load_global_distributed_load_solver(slope_deg) -> None:
+    """積雪荷重を全体座標の鉛直分布荷重に変換し、ソルバーで釣り合いを検証する。
+
+    水平投影スパン = L * cos(theta) なので、鉛直反力の合計は
+    q0 * b * (L * cos(theta)) となる。水平反力は 0。
+    """
+    snow = 2000.0
+    width = 1.5
+    L = 4.0
+    slope_rad = math.radians(slope_deg)
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("i", np.array([0.0, 0.0, 0.0])),
+        _node("j", np.array([L * math.cos(slope_rad), 0.0, L * math.sin(slope_rad)])),
+    ]
+    elements = [BeamElement(id="beam", node_i_id="i", node_j_id="j", material=mat, section=sec)]
+    bcs = [
+        BoundaryCondition(node_id="i", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="j", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    dl = snow_load_to_distributed(snow, slope_rad, width, element_id="beam")
+    assert isinstance(dl, DistributedLoad)
+    assert dl.coordinate_system == "global"
+    loaded = model.model_copy(update={"distributed_loads": [dl]})
+    result = solve_frame(loaded)
+
+    expected_vertical = snow * width * L * math.cos(slope_rad)
+    total_vertical = sum(result.reactions[n.id][2] for n in nodes)
+    assert abs(total_vertical - expected_vertical) < ATOL * max(1.0, expected_vertical)
+
+    total_horizontal = math.hypot(
+        sum(result.reactions[n.id][0] for n in nodes),
+        sum(result.reactions[n.id][1] for n in nodes),
+    )
+    assert total_horizontal < ATOL * max(1.0, expected_vertical)
+
+
+@pytest.mark.parametrize("slope_deg", [0.0, 32.0, 45.0])
 def test_snow_load_vertical_equilibrium(slope_deg) -> None:
     """水平投影面上の積雪荷重を変換したとき、鉛直合力が保存されることを確認。"""
     snow = 2000.0
     width = 1.5
     slope_rad = math.radians(slope_deg)
-    q = snow_load_to_distributed(snow, slope_rad, width)
+    dl = snow_load_to_distributed(snow, slope_rad, width, element_id="beam")
 
-    # 鉛直成分: qx * sin + qz * cos（下向きを正）
-    vertical_per_length = -(q[0] * math.sin(slope_rad) + q[2] * math.cos(slope_rad))
+    # 全体座標の鉛直下向き成分
+    vertical_per_length = -dl.qz_n_m
     expected = snow * width * math.cos(slope_rad)
     assert abs(vertical_per_length - expected) < ATOL * max(1.0, expected)
 
@@ -172,12 +213,11 @@ def test_snow_load_fault_injection_sign_error() -> None:
     snow = 2000.0
     width = 1.5
     slope_rad = math.radians(32.0)
-    q = snow_load_to_distributed(snow, slope_rad, width)
+    dl = snow_load_to_distributed(snow, slope_rad, width, element_id="beam")
 
     # 意図的な符号反転（故障注入例）
-    q_bad = q.copy()
-    q_bad[0] *= -1.0
-    vertical_per_length = -(q_bad[0] * math.sin(slope_rad) + q_bad[2] * math.cos(slope_rad))
+    dl_bad = dl.model_copy(update={"qz_n_m": -dl.qz_n_m})
+    vertical_per_length = -dl_bad.qz_n_m
     expected = snow * width * math.cos(slope_rad)
     assert abs(vertical_per_length - expected) > 1.0e-6 * max(1.0, expected)
 
@@ -188,11 +228,11 @@ def test_snow_load_fault_injection_cos_squared() -> None:
     width = 1.5
     slope_rad = math.radians(32.0)
     c = math.cos(slope_rad)
-    s = math.sin(slope_rad)
-    qz_bad = -snow * width * c  # 誤り: cos² ではなく cos
-    qx = -snow * width * c * s
-    vertical_per_length = -(qx * s + qz_bad * c)
-    expected = snow * width * c
+    # 誤り: cos² ではなく cos
+    qz_bad = -snow * width * c
+    dl_bad = DistributedLoad(element_id="beam", coordinate_system="global", qz_n_m=qz_bad)
+    vertical_per_length = -dl_bad.qz_n_m
+    expected = snow * width * c * c
     assert abs(vertical_per_length - expected) > 1.0e-6 * max(1.0, expected)
 
 
