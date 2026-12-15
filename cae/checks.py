@@ -62,7 +62,7 @@ def check_member_stress(
     allowables: MemberAllowables,
 ) -> SafetyCheckResult:
     """曲げ・軸合成応力照査。"""
-    capacity = min(allowables.allowable_bending_stress_pa, allowables.allowable_axial_stress_pa)
+    capacity = allowables.allowable_bending_stress_pa
     sf = capacity / max_stress_pa if max_stress_pa > 0.0 else float("inf")
     return SafetyCheckResult(
         mode="member_stress",
@@ -72,7 +72,7 @@ def check_member_stress(
         demand=max_stress_pa,
         capacity=capacity,
         unit="Pa",
-        detail="合成法線応力と許容応力度の比",
+        detail="合成法線応力と許容曲げ応力度の比",
     )
 
 
@@ -316,7 +316,7 @@ def check_global_stability(
             demand=horizontal,
             capacity=friction_capacity,
             unit="N",
-            detail="μ Σ max(0, -Rz) / √(Fx² + Fy²)",
+            detail="μ Σ max(0, +Rz) / √(Fx² + Fy²)",
         ),
         SafetyCheckResult(
             mode="overturning",

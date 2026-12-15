@@ -507,7 +507,10 @@ def solve_frame(model: FrameModel) -> AnalysisResult:
                 q_vec = dl.vector()
                 if dl.coordinate_system == "global":
                     q_local[:3] += lambda_mat @ q_vec[:3]
-                    q_local[3] += q_vec[3]
+                    # tx_nm_m は全体座標系で X 軸周りのトルク密度として解釈し、
+                    # 要素軸方向成分だけを取り出す。
+                    t_global_vector = np.array([q_vec[3], 0.0, 0.0], dtype=float)
+                    q_local[3] += float((lambda_mat @ t_global_vector)[0])
                 else:
                     q_local += q_vec
 
