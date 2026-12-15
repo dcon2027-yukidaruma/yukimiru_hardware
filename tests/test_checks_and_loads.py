@@ -18,6 +18,7 @@ from cae.checks import (
 )
 from cae.loads import snow_load_to_distributed
 from cae.models import (
+    AnalysisResult,
     BeamElement,
     BoundaryCondition,
     FrameModel,
@@ -239,17 +240,31 @@ def test_member_stress_check_transverse_y_load() -> None:
     sigma_theory = P * L / (4.0 * sec.section_modulus_y_m3)
     assert abs(sigma_max - sigma_theory) < ATOL * max(1.0, sigma_theory)
 
-    check = check_member_stress(
+    # 安全率 > 1
+    check_pass = check_member_stress(
         "transverse",
         sigma_max,
         allowables=MemberAllowables(
-            allowable_bending_stress_pa=sigma_max,
-            allowable_axial_stress_pa=sigma_max,
+            allowable_bending_stress_pa=sigma_max * 1.2,
+            allowable_axial_stress_pa=sigma_max * 1.2,
             allowable_shear_stress_pa=135.0e6,
         ),
     )
-    assert check.passed
-    assert abs(check.safety_factor - 1.0) < RTOL
+    assert check_pass.passed
+    assert abs(check_pass.safety_factor - 1.2) < RTOL
+
+    # 安全率 < 1
+    check_fail = check_member_stress(
+        "transverse",
+        sigma_max,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=sigma_max * 0.8,
+            allowable_axial_stress_pa=sigma_max * 0.8,
+            allowable_shear_stress_pa=135.0e6,
+        ),
+    )
+    assert not check_fail.passed
+    assert abs(check_fail.safety_factor - 0.8) < RTOL
 
 
 def test_member_stress_check_fail() -> None:
@@ -278,6 +293,19 @@ def test_euler_buckling_compression() -> None:
     assert abs(result.safety_factor - 2.0) < RTOL
 
 
+def test_euler_buckling_fail() -> None:
+    sec = _rect_section()
+    mat = _steel()
+    elem = BeamElement(id="col", node_i_id="a", node_j_id="b", material=mat, section=sec)
+    L = 3.0
+    I_min = min(sec.moment_of_inertia_y_m4, sec.moment_of_inertia_z_m4)
+    p_cr = math.pi**2 * mat.youngs_modulus_pa * I_min / L**2
+    N = -1.2 * p_cr
+    result = check_euler_buckling("col", elem, L, N)
+    assert not result.passed
+    assert abs(result.safety_factor - 1.0 / 1.2) < RTOL
+
+
 def test_euler_buckling_tension_ignored() -> None:
     sec = _rect_section()
     mat = _steel()
@@ -293,18 +321,34 @@ def test_rectangular_shear_check() -> None:
     elem = BeamElement(id="beam", node_i_id="a", node_j_id="b", material=mat, section=sec)
     V = 10000.0
     tau_max = 1.5 * V / sec.area_m2
-    result = check_rectangular_shear(
+
+    # 安全率 > 1
+    result_pass = check_rectangular_shear(
         "beam",
         elem,
         V,
         allowables=MemberAllowables(
             allowable_bending_stress_pa=235.0e6,
             allowable_axial_stress_pa=235.0e6,
-            allowable_shear_stress_pa=tau_max,
+            allowable_shear_stress_pa=tau_max * 1.2,
         ),
     )
-    assert result.passed
-    assert abs(result.safety_factor - 1.0) < RTOL
+    assert result_pass.passed
+    assert abs(result_pass.safety_factor - 1.2) < RTOL
+
+    # 安全率 < 1
+    result_fail = check_rectangular_shear(
+        "beam",
+        elem,
+        V,
+        allowables=MemberAllowables(
+            allowable_bending_stress_pa=235.0e6,
+            allowable_axial_stress_pa=235.0e6,
+            allowable_shear_stress_pa=tau_max * 0.8,
+        ),
+    )
+    assert not result_fail.passed
+    assert abs(result_fail.safety_factor - 0.8) < RTOL
 
 
 def test_clamp_slip_check() -> None:
@@ -327,10 +371,16 @@ def test_clamp_slip_check() -> None:
     loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="L1", fx_n=5000.0)]})
     result = solve_frame(loaded)
 
-    allowables = JointAllowables(allowable_slip_force_n=1.0e6)
-    slip_results = check_clamp_slip(model, result, allowables)
-    for r in slip_results:
-        assert r.passed
+    slip_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=1.0e6))
+    max_demand = max(r.demand for r in slip_results)
+
+    # 安全率 > 1
+    pass_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=max_demand * 1.2))
+    assert all(r.passed for r in pass_results)
+
+    # 安全率 < 1
+    fail_results = check_clamp_slip(model, result, JointAllowables(allowable_slip_force_n=max_demand * 0.8))
+    assert any(not r.passed for r in fail_results)
 
 
 def test_end_release_preserves_mechanism_detection() -> None:
@@ -365,8 +415,87 @@ def test_end_release_preserves_mechanism_detection() -> None:
         solve_frame(loaded)
 
 
-def test_global_stability_check() -> None:
-    """対称単純支持梁の反力から滑動・転倒・引き抜き照査を検証。"""
+def test_mechanism_at_collinear_joint_both_sides_released() -> None:
+    """共線の2要素の接合点で両側とも My,Mz を解放すると、曲げ剛性が失われてメカニズムとなる。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("a", np.array([0.0, 0.0, 0.0])),
+        _node("b", np.array([2.0, 0.0, 0.0])),
+        _node("c", np.array([4.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(
+            id="AB",
+            node_i_id="a",
+            node_j_id="b",
+            material=mat,
+            section=sec,
+            release_end_my=True,
+            release_end_mz=True,
+        ),
+        BeamElement(
+            id="BC",
+            node_i_id="b",
+            node_j_id="c",
+            material=mat,
+            section=sec,
+            release_start_my=True,
+            release_start_mz=True,
+        ),
+    ]
+    # 両端の並進のみ拘束（回転は自由）
+    bcs = [
+        BoundaryCondition(node_id="a", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="c", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="b", fy_n=-1000.0)]})
+    with pytest.raises(np.linalg.LinAlgError):
+        solve_frame(loaded)
+
+
+def test_continuous_side_prevents_mechanism_at_partial_release() -> None:
+    """接合点で片側だけ My,Mz を解放しても、もう一方が連続なら回転が自動固定されず解が出る。"""
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("a", np.array([0.0, 0.0, 0.0])),
+        _node("b", np.array([2.0, 0.0, 0.0])),
+        _node("c", np.array([4.0, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(
+            id="AB",
+            node_i_id="a",
+            node_j_id="b",
+            material=mat,
+            section=sec,
+            release_end_my=True,
+            release_end_mz=True,
+        ),
+        BeamElement(id="BC", node_i_id="b", node_j_id="c", material=mat, section=sec),
+    ]
+    bcs = [
+        _clamped_bc("a"),
+        _pinned_bc("c"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="b", fy_n=-1000.0)]})
+    result = solve_frame(loaded)
+
+    # 変位が有限（下向き）
+    assert result.displacements["b"][1] < 0.0
+    # 全体釣り合い: 支点反力の y 成分の合力は +1000 N
+    react_sum = sum(result.reactions[n.id][1] for n in nodes)
+    assert abs(react_sum - 1000.0) < 1.0e-6
+    # 解放端のモーメントはゼロ
+    assert abs(float(result.element_forces["AB"].node_j[4])) < ATOL * max(1.0, 1000.0)
+    assert abs(float(result.element_forces["AB"].node_j[5])) < ATOL * max(1.0, 1000.0)
+
+
+def _simply_supported_global_stability_model() -> tuple[FrameModel, AnalysisResult]:
+    """滑動・転倒・引き抜き照査用の対称単純支持梁。"""
     L = 4.0
     P = 1000.0
     sec = _rect_section()
@@ -386,9 +515,52 @@ def test_global_stability_check() -> None:
     ]
     model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
     loaded = model.model_copy(update={"nodal_loads": [NodalLoad(node_id="center", fz_n=-P)]})
-    result = solve_frame(loaded)
+    return loaded, solve_frame(loaded)
 
+
+def test_global_stability_check() -> None:
+    """対称単純支持梁の反力から滑動・転倒・引き抜き照査を検証（SF > 1）。"""
+    loaded, result = _simply_supported_global_stability_model()
     allowables = FoundationAllowables(friction_coefficient=0.5, anchor_pullout_force_n=1.0e6)
-    stability = check_global_stability(model, result, allowables)
+    stability = check_global_stability(loaded, result, allowables)
     for r in stability:
         assert r.passed
+
+
+def test_global_stability_check_fail() -> None:
+    """許容値を作用値より低く設定し、滑動・引き抜きの不合格を検証（SF < 1）。"""
+    L = 4.0
+    sec = _rect_section()
+    mat = _steel()
+    nodes = [
+        _node("left", np.zeros(3)),
+        _node("center", np.array([L / 2.0, 0.0, 0.0])),
+        _node("right", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="left", node_j_id="center", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="center", node_j_id="right", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        BoundaryCondition(node_id="right", uy=True, uz=True),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = model.model_copy(
+        update={"nodal_loads": [NodalLoad(node_id="center", fx_n=-1000.0, fz_n=-1000.0)]}
+    )
+    result = solve_frame(loaded)
+
+    # 摩擦係数を小さくして水平滑動を不合格にする
+    allowables = FoundationAllowables(friction_coefficient=0.1, anchor_pullout_force_n=1.0e6)
+    stability = check_global_stability(loaded, result, allowables)
+    sliding = next(r for r in stability if r.mode == "horizontal_sliding")
+    assert not sliding.passed
+    assert sliding.safety_factor < 1.0
+
+    # アンカー許容引き抜き力を極端に小さくして引き抜き不合格にする
+    allowables2 = FoundationAllowables(friction_coefficient=0.5, anchor_pullout_force_n=1.0e-6)
+    stability2 = check_global_stability(loaded, result, allowables2)
+    pullout = next(r for r in stability2 if r.mode == "anchor_pullout")
+    assert not pullout.passed
+    assert pullout.safety_factor < 1.0

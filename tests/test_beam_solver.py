@@ -16,7 +16,7 @@ from cae.models import (
     Node,
     Section,
 )
-from cae.solver import solve_frame
+from cae.solver import _internal_forces_at, solve_frame
 
 RTOL = 1.0e-10
 ATOL = 1.0e-10
@@ -846,6 +846,80 @@ def test_circular_biaxial_internal_max() -> None:
     sigma_theory = M_comb / sec.section_modulus_z_m3
     sigma_max = max(result.element_max_stress_pa.values())
     assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max_one_element() -> None:
+    """1要素の円形断面単純支持梁。端点モーメントがゼロなので内部極値点が必須。"""
+    L = 4.0
+    qy = 1500.0
+    qz = 2000.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [_node("left", np.zeros(3)), _node("right", np.array([L, 0.0, 0.0]))]
+    elements = [BeamElement(id="beam", node_i_id="left", node_j_id="right", material=mat, section=sec)]
+    bcs = [
+        BoundaryCondition(node_id="left", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("right"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[DistributedLoad(element_id="beam", qy_n_m=-qy, qz_n_m=-qz)],
+    )
+    result = solve_frame(loaded)
+
+    My_center = qz * L * L / 8.0
+    Mz_center = qy * L * L / 8.0
+    M_comb = math.sqrt(My_center**2 + Mz_center**2)
+    sigma_theory = M_comb / sec.section_modulus_z_m3
+    sigma_max = max(result.element_max_stress_pa.values())
+    assert _relative_error(sigma_max, sigma_theory) < RTOL
+
+
+def test_circular_biaxial_internal_max_nonproportional() -> None:
+    """2要素の円形断面単純支持梁。要素ごとに y/z 荷重比が異なり、
+    合成曲げモーメント sqrt(My²+Mz²) の最大が要素内部に現れる。"""
+    L = 4.0
+    sec = _circ_section()
+    mat = _steel()
+    nodes = [
+        _node("n0", np.zeros(3)),
+        _node("n1", np.array([L / 2.0, 0.0, 0.0])),
+        _node("n2", np.array([L, 0.0, 0.0])),
+    ]
+    elements = [
+        BeamElement(id="b0", node_i_id="n0", node_j_id="n1", material=mat, section=sec),
+        BeamElement(id="b1", node_i_id="n1", node_j_id="n2", material=mat, section=sec),
+    ]
+    bcs = [
+        BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
+        _pinned_bc("n2"),
+    ]
+    model = FrameModel(nodes=nodes, elements=elements, boundary_conditions=bcs)
+    loaded = _model_with_loads(
+        model,
+        distributed_loads=[
+            DistributedLoad(element_id="b0", qy_n_m=-2000.0, qz_n_m=-1000.0, coordinate_system="local"),
+            DistributedLoad(element_id="b1", qy_n_m=-2000.0, qz_n_m=-3000.0, coordinate_system="local"),
+        ],
+    )
+    result = solve_frame(loaded)
+
+    # 内部力の公式を直接密にサンプリングした値を期待値とする。
+    for elem_id, qy, qz in [("b0", 2000.0, 1000.0), ("b1", 2000.0, 3000.0)]:
+        ef = result.element_forces[elem_id]
+        fi = np.array(ef.node_i)
+        fj = np.array(ef.node_j)
+        q_local = np.array([0.0, -qy, -qz, 0.0])
+        Le = L / 2.0
+        xs = np.linspace(0.0, Le, 2001)
+        sigma_dense = max(
+            abs(_internal_forces_at(x, Le, fi, fj, q_local)[0]) / sec.area_m2
+            + np.linalg.norm(_internal_forces_at(x, Le, fi, fj, q_local)[4:]) / sec.section_modulus_z_m3
+            for x in xs
+        )
+        sigma_solver = result.element_max_stress_pa[elem_id]
+        assert _relative_error(sigma_solver, sigma_dense) < 1.0e-3
 
 
 # ---------------------------------------------------------------------------
