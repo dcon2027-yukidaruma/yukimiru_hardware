@@ -239,6 +239,57 @@ def _relative_error(actual: float, expected: float) -> float:
     return abs((actual - expected) / expected)
 
 
+def _hard_fail_checks(model: FrameModel, result) -> dict[str, tuple[bool, str]]:
+    """仕様 1.7 の Hard Fail 判定（対称性、残差、力・モーメント釣り合い）。"""
+    checks: dict[str, tuple[bool, str]] = {}
+
+    # 対称性
+    K = np.array(result.global_stiffness)
+    norm_K = float(np.linalg.norm(K, ord=np.inf))
+    if norm_K > 0.0:
+        sym_err = float(np.linalg.norm(K - K.T, ord=np.inf)) / norm_K
+    else:
+        sym_err = float(np.linalg.norm(K - K.T, ord=np.inf))
+    checks["symmetry"] = (sym_err < 1.0e-12, f"{sym_err:.3e}")
+
+    # 残差
+    checks["residual"] = (result.residual < 1.0e-12, f"{result.residual:.3e}")
+
+    # 力・モーメントの釣り合い（外接箱中心を原点）
+    from cae.checks import _global_external_force_and_moment
+
+    coords = {n.id: n.coordinates() for n in model.nodes}
+    all_coords = np.vstack(list(coords.values()))
+    origin = (np.min(all_coords, axis=0) + np.max(all_coords, axis=0)) / 2.0
+    bbox_diag = float(np.linalg.norm(np.max(all_coords, axis=0) - np.min(all_coords, axis=0)))
+    if bbox_diag < 1.0e-12:
+        bbox_diag = 1.0
+
+    ext_force, ext_moment_origin = _global_external_force_and_moment(model)
+    ext_moment_center = ext_moment_origin - np.cross(origin, ext_force)
+
+    f_react = np.zeros(3, dtype=float)
+    m_react_center = np.zeros(3, dtype=float)
+    for bc in model.boundary_conditions:
+        r = coords[bc.node_id]
+        react = np.array(result.reactions[bc.node_id])
+        f_react += react[:3]
+        m_react_center += react[3:] + np.cross(r - origin, react[:3])
+
+    f_sum = ext_force + f_react
+    m_sum = ext_moment_center + m_react_center
+
+    force_scale = max(1.0, float(np.linalg.norm(ext_force)))
+    moment_scale = max(1.0, float(np.linalg.norm(ext_moment_origin)), force_scale * bbox_diag)
+
+    f_ok = float(np.linalg.norm(f_sum)) < 1.0e-10 * force_scale
+    m_ok = float(np.linalg.norm(m_sum)) < 1.0e-10 * moment_scale
+    checks["force_equilibrium"] = (f_ok, f"{float(np.linalg.norm(f_sum)):.3e}")
+    checks["moment_equilibrium"] = (m_ok, f"{float(np.linalg.norm(m_sum)):.3e}")
+
+    return checks
+
+
 def _run_case(
     name: str,
     model: FrameModel,
@@ -255,9 +306,13 @@ def _run_case(
     if analytic_value is not None:
         rel_err = _relative_error(computed, analytic_value)
 
-    passed = result.residual < 1.0e-12
+    hard = _hard_fail_checks(model, result)
+    passed = all(ok for ok, _ in hard.values())
     if rel_err is not None and rel_err >= 1.0e-10:
         passed = False
+
+    failed = [name for name, (ok, _) in hard.items() if not ok]
+    notes = f"hard fails: {', '.join(failed)}" if failed else ""
 
     return BenchmarkResult(
         name=name,
@@ -271,6 +326,7 @@ def _run_case(
         residual=result.residual,
         condition_number=result.condition_number,
         passed=passed,
+        notes=notes,
     )
 
 
@@ -389,19 +445,20 @@ def _markdown_report(results: list[BenchmarkResult]) -> str:
         "# CAE Beam Solver Benchmark Report",
         "",
         "| Case | N | Analytic | Computed | Rel. Error | Residual | Cond(κ2) | "
-        "Time median [ms] | Time p95 [ms] | Peak Mem [kB] | PASS/FAIL |",
+        "Time median [ms] | Time p95 [ms] | Peak Mem [kB] | PASS/FAIL | Notes |",
         "|------|---|----------|----------|------------|----------|----------|"
-        "------------------|---------------|---------------|-----------|",
+        "------------------|---------------|---------------|-----------|-------|",
     ]
     for r in results:
         analytic = f"{r.analytic_value:.6e}" if r.analytic_value is not None else "—"
         computed = f"{r.computed_value:.6e}" if r.computed_value is not None else "—"
         rel = f"{r.relative_error:.3e}" if r.relative_error is not None else "—"
         pf = "PASS" if r.passed else "FAIL"
+        notes = r.notes if r.notes else "—"
         lines.append(
             f"| {r.name} | {r.n_elements} | {analytic} | {computed} | {rel} | "
             f"{r.residual:.3e} | {r.condition_number:.3e} | {r.time_median_ms:.6f} | "
-            f"{r.time_p95_ms:.6f} | {r.peak_memory_kb:.3f} | {pf} |"
+            f"{r.time_p95_ms:.6f} | {r.peak_memory_kb:.3f} | {pf} | {notes} |"
         )
     return "\n".join(lines)
 
