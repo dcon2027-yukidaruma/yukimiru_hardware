@@ -148,6 +148,45 @@ def _equivalent_nodal_load_local(length_m: float, q_local: np.ndarray) -> np.nda
     return f
 
 
+def _condensed_element_matrices(
+    k_loc: np.ndarray,
+    f_eq_loc: np.ndarray,
+    released: list[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[int], list[int]]:
+    """静的縮約で解放自由度を除去した要素剛性・等価節点荷重を返す。
+
+    Returns:
+        K_condensed: 縮約後の (n_retained x n_retained) 剛性マトリクス
+        f_condensed: 縮約後の (n_retained,) 等価荷重
+        K_sr: 解放-保持結合剛性（復元用）
+        K_ss_inv: 解放自由度逆行列（復元用）
+        retained: 保持自由度インデックス
+        released_sorted: 解放自由度インデックス（昇順）
+    """
+    released_sorted = sorted(released)
+    all_dofs = list(range(12))
+    retained = [i for i in all_dofs if i not in released_sorted]
+
+    if not released_sorted:
+        return k_loc.copy(), f_eq_loc.copy(), np.zeros((0, 12)), np.zeros((0, 0)), retained, released_sorted
+
+    k_rr = k_loc[np.ix_(retained, retained)]
+    k_rs = k_loc[np.ix_(retained, released_sorted)]
+    k_sr = k_loc[np.ix_(released_sorted, retained)]
+    k_ss = k_loc[np.ix_(released_sorted, released_sorted)]
+    f_r = f_eq_loc[retained]
+    f_s = f_eq_loc[released_sorted]
+
+    try:
+        k_ss_inv = np.linalg.inv(k_ss)
+    except np.linalg.LinAlgError as exc:
+        raise np.linalg.LinAlgError("解放自由度部分の剛性マトリクスが特異です。") from exc
+
+    k_condensed = k_rr - k_rs @ k_ss_inv @ k_sr
+    f_condensed = f_r - k_rs @ k_ss_inv @ f_s
+    return k_condensed, f_condensed, k_sr, k_ss_inv, retained, released_sorted
+
+
 def _internal_forces_at(
     x_m: float,
     length_m: float,
@@ -236,7 +275,7 @@ _RESIDUAL_TOLERANCE = 1.0e-12
 
 
 def solve_frame(model: FrameModel) -> AnalysisResult:
-    """直接剛性法で1D空間梁モデルを解く。"""
+    """直接剛性法で1D空間梁モデルを解く（端解放対応）。"""
     n_nodes = len(model.nodes)
     ndof = n_nodes * 6
     K = np.zeros((ndof, ndof), dtype=float)
@@ -258,45 +297,72 @@ def solve_frame(model: FrameModel) -> AnalysisResult:
         lambda_mat = _rotation_matrix(e_x, elem.roll_rad)
         T = _transformation_matrix(lambda_mat)
         k_loc = _local_stiffness(elem, length_m)
-        k_glob = T.T @ k_loc @ T
         dofs = _element_dofs(elem, node_index)
-        K[np.ix_(dofs, dofs)] += k_glob
+        released = elem.released_local_dofs()
 
-        elem_data[elem.id] = {
-            "elem": elem,
-            "length_m": length_m,
-            "e_x": e_x,
-            "lambda": lambda_mat,
-            "T": T,
-            "k_loc": k_loc,
-            "dofs": dofs,
-        }
+        # 分布荷重は局所座標へ
+        q_local = np.zeros(4, dtype=float)
+        for dl in model.distributed_loads:
+            if dl.element_id == elem.id:
+                q_vec = dl.vector()
+                if dl.coordinate_system == "global":
+                    q_local[:3] += lambda_mat @ q_vec[:3]
+                    q_local[3] += q_vec[3]
+                else:
+                    q_local += q_vec
+
+        f_eq_loc = _equivalent_nodal_load_local(length_m, q_local)
+
+        if released:
+            k_condensed, f_condensed, k_sr, k_ss_inv, retained, released_sorted = _condensed_element_matrices(
+                k_loc, f_eq_loc, released
+            )
+            T_r = T[retained, :]
+            k_glob = T_r.T @ k_condensed @ T_r
+            f_glob = T_r.T @ f_condensed
+            elem_data[elem.id] = {
+                "elem": elem,
+                "length_m": length_m,
+                "e_x": e_x,
+                "lambda": lambda_mat,
+                "T": T,
+                "T_r": T_r,
+                "k_loc": k_loc,
+                "k_sr": k_sr,
+                "k_ss_inv": k_ss_inv,
+                "retained": retained,
+                "released": released_sorted,
+                "f_eq_loc": f_eq_loc,
+                "q_local": q_local,
+                "dofs": dofs,
+            }
+        else:
+            k_glob = T.T @ k_loc @ T
+            f_glob = T.T @ f_eq_loc
+            elem_data[elem.id] = {
+                "elem": elem,
+                "length_m": length_m,
+                "e_x": e_x,
+                "lambda": lambda_mat,
+                "T": T,
+                "T_r": T,
+                "k_loc": k_loc,
+                "k_sr": np.zeros((0, 12)),
+                "k_ss_inv": np.zeros((0, 0)),
+                "retained": list(range(12)),
+                "released": [],
+                "f_eq_loc": f_eq_loc,
+                "q_local": q_local,
+                "dofs": dofs,
+            }
+
+        K[np.ix_(dofs, dofs)] += k_glob
+        F[dofs] += f_glob
 
     # 節点荷重
     for nl in model.nodal_loads:
         dofs = _node_dofs(node_index[nl.node_id])
         F[dofs] += nl.vector()
-
-    # 分布荷重 → 等価節点荷重
-    q_locals: dict[str, np.ndarray] = {}
-    for dl in model.distributed_loads:
-        data = elem_data[dl.element_id]
-        length_m = data["length_m"]
-        lambda_mat = data["lambda"]
-        T = data["T"]
-        dofs = data["dofs"]
-
-        q_vec = dl.vector()
-        if dl.coordinate_system == "global":
-            q_local = np.zeros(4, dtype=float)
-            q_local[:3] = lambda_mat @ q_vec[:3]
-            q_local[3] = q_vec[3]
-        else:
-            q_local = q_vec.copy()
-        q_locals[dl.element_id] = q_local
-
-        f_eq_loc = _equivalent_nodal_load_local(length_m, q_local)
-        F[dofs] += T.T @ f_eq_loc
 
     # 境界条件
     fixed = np.zeros(ndof, dtype=bool)
@@ -304,6 +370,15 @@ def solve_frame(model: FrameModel) -> AnalysisResult:
         base = node_index[bc.node_id] * 6
         for i, is_fixed in enumerate(bc.fixed_dofs()):
             if is_fixed:
+                fixed[base + i] = True
+
+    # 剛性が全く寄与しない回転自由度（端解放など）を自動的に固定する。
+    # これにより、意図的なピン接合による特異 diagonal を回避する。
+    diag_K = np.diag(K)
+    for node in model.nodes:
+        base = node_index[node.id] * 6
+        for i in (3, 4, 5):  # rx, ry, rz
+            if not fixed[base + i] and abs(diag_K[base + i]) < 1.0e-18:
                 fixed[base + i] = True
 
     free = ~fixed
@@ -342,19 +417,28 @@ def solve_frame(model: FrameModel) -> AnalysisResult:
     for elem in model.elements:
         data = elem_data[elem.id]
         T = data["T"]
+        T_r = data["T_r"]
         k_loc = data["k_loc"]
         dofs = data["dofs"]
         length_m = data["length_m"]
+        retained = data["retained"]
+        released = data["released"]
+        k_sr = data["k_sr"]
+        k_ss_inv = data["k_ss_inv"]
+        f_eq_loc = data["f_eq_loc"]
+        q_local = data["q_local"]
 
         u_e = u[dofs]
-        u_loc = T @ u_e
+        u_loc_r = T_r @ u_e
 
-        f_eq_loc = np.zeros(12, dtype=float)
-        q_local = np.zeros(4, dtype=float)
-        for dl in model.distributed_loads:
-            if dl.element_id == elem.id:
-                q_local += q_locals[dl.element_id]
-                f_eq_loc += _equivalent_nodal_load_local(length_m, q_locals[dl.element_id])
+        if released:
+            f_s = f_eq_loc[released]
+            u_loc_s = -k_ss_inv @ (k_sr @ u_loc_r - f_s)
+            u_loc = np.zeros(12, dtype=float)
+            u_loc[retained] = u_loc_r
+            u_loc[released] = u_loc_s
+        else:
+            u_loc = T @ u_e
 
         f_end_loc = k_loc @ u_loc - f_eq_loc
         node_i = f_end_loc[:6].tolist()
