@@ -3,7 +3,7 @@ metadata:
   phase: 1
   repo_name: yukimiru_hardware
   owner: DCON2027 Hardware Team
-  last_updated: "2026-12-10"
+  last_updated: "2026-12-16"
   status: draft
 
 experiment:
@@ -15,27 +15,42 @@ experiment:
     - CAD/CAE モデルの骨格作成
 
 structure:
-  # Phase1 では寸法は仮置き。単位体系は mm, kg, N。
-  overall_width: null
-  overall_length: null
-  eave_height: null
-  roof_pitch_deg: null
-  bay_spacing: null
-  purlin_spacing: null
+  # Phase1 架台（代替案B：中段P3なし・2点支持・2×4垂木・ズレ止めブロックあり）
+  # 単位は mm, deg。
+  overall_width_mm: 1200.0
+  overall_length_mm: 1060.0
+  roof_area_m2: 1.272
+  roof_pitch_deg: 32.0
+  eave_height_mm: 520.0
+  ridge_height_mm: 1020.0
+  bay_spacing_mm: 800.0
+  p3_length_mm: 1200.0
+  p3_support_locations_x_mm: [100.0, 1100.0]
+  p3_overhang_each_end_mm: 100.0
+  purlin_locations_x_mm: [22.5, 455.0, 910.0, 1177.5]
+  purlin_span_mm: 943.4
+  purlin_load_span_mm: 1060.0
+  purlin_eave_overhang_mm: 58.0
+  purlin_ridge_overhang_mm: 59.0
   base_frame:
-    material: SUS304 角パイプ（仮）
-    section: □-50x50x3（仮）
+    material: STK500
+    section: phi48.6x2.4
   roof_panel:
     material: ガルバリウム鋼板（仮）
     thickness_mm: null
 
 loads:
-  # Phase1 では荷重数値は仮置き。単位は kN/m2, m/s, kN。
-  dead_load_kn_m2: null
+  # 積雪 500 kg + 屋根自重 30 kg = 5198 N（= 1.272 m^2 に分布）
+  # 単位は kN/m2。
+  dead_load_kn_m2: 0.2313
   live_load_kn_m2: null
-  snow_load_kn_m2: null
+  snow_load_kn_m2: 3.8548
   wind_speed_ms: null
   point_test_load_kn: null
+  total_roof_load_n: 5198.0
+
+# 垂木の負担幅（隣接垂木間の中間までを負担、単位 mm）
+purlin_tributary_widths_mm: [238.75, 443.75, 361.25, 156.25]
 
 tolerances:
   fabrication_mm: 2.0
@@ -43,5 +58,5 @@ tolerances:
   measurement_percent: 2.0
 
 notes: |
-  本 YAML は Phase1 の骨格定義です。
-  具体的な寸法・荷重・材料値は後続 Issue で確定させ、null 値を置き換えます。
+  本 YAML は Phase1 架台の代替案B（中段P3なし・2点支持・2×4垂木・ズレ止めブロックあり）の設計条件です。
+  すべての寸法・位置・荷重は SI 単位（m, N, Pa, rad, kg）に換算して使用してください。

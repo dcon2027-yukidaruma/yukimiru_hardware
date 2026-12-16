@@ -1,4 +1,4 @@
-version: "0.1.0"
+version: "0.2.0"
 
 unit_system:
   length: mm
@@ -8,26 +8,45 @@ unit_system:
   density: kg/m3
 
 materials:
-  SS400_placeholder:
-    name: SS400（仮）
-    density: null
-    young_modulus: null
+  sugi_2x4:
+    name: スギ無等級 2×4 垂木
+    density: 400.0
+    young_modulus: 7000.0
     yield_strength: null
-    notes: 一般構造用圧延鋼材。数値は後続 Issue で設定。
+    poisson_ratio: 0.3
+    allowable_bending_stress_mpa: 8.1
+    allowable_shear_stress_mpa: 0.9
+    rectangular_width_mm: 38.0
+    rectangular_height_mm: 89.0
+    notes: 長期許容曲げ応力度 8.1 N/mm²。ねじり定数はサン・ヴナン近似式で計算。
 
-  SUS304_placeholder:
-    name: SUS304（仮）
-    density: null
-    young_modulus: null
+  STK500:
+    name: STK500 単管（φ48.6×t2.4）
+    density: 7850.0
+    young_modulus: 205000.0
     yield_strength: null
-    notes: ステンレス鋼。数値は後続 Issue で設定。
+    allowable_bending_stress_mpa: 237.0
+    allowable_shear_stress_mpa: 136.0
+    poisson_ratio: 0.3
+    circular_diameter_mm: 48.6
+    circular_thickness_mm: 2.4
+    notes: 仮設単管 E=205000 N/mm²、許容曲げ 237 N/mm²。せん断弾性係数は G=E/(2(1+ν))。
 
-  AL6061_placeholder:
-    name: A6061-T6（仮）
+  clamp_orthogonal:
+    name: 直交クランプ
     density: null
     young_modulus: null
     yield_strength: null
-    notes: アルミ合金。数値は後続 Issue で設定。
+    allowable_slip_force_n: 4900.0
+    notes: 直交クランプ許容荷重 4.9 kN。
+
+  clamp_free:
+    name: 自在クランプ
+    density: null
+    young_modulus: null
+    yield_strength: null
+    allowable_slip_force_n: 3430.0
+    notes: 自在クランプ許容荷重 3.43 kN。
 
   GALVALUME_placeholder:
     name: ガルバリウム鋼板（仮）

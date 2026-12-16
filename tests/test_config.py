@@ -16,11 +16,17 @@ def test_project_spec_schema() -> None:
     assert spec.metadata.phase == 1
     assert spec.metadata.repo_name == "yukimiru_hardware"
     assert isinstance(spec.experiment["objectives"], list)
+    assert spec.structure.overall_width_mm == 1200.0
+    assert spec.structure.roof_pitch_deg == 32.0
+    assert spec.loads.total_roof_load_n == 5198.0
+    assert len(spec.purlin_tributary_widths_mm) == len(spec.structure.purlin_locations_x_mm)
 
 
 def test_materials_schema() -> None:
     mats = load_materials()
-    assert "SS400_placeholder" in mats.materials
+    assert "sugi_2x4" in mats.materials
+    assert "STK500" in mats.materials
+    assert "clamp_orthogonal" in mats.materials
     assert mats.unit_system["length"] == "mm"
     assert mats.unit_system["force"] == "N"
 

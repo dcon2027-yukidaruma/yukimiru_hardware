@@ -38,7 +38,7 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["params*", "cae*"]
+include = ["params*", "cae*", "phase1*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
