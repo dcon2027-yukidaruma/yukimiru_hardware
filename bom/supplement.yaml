@@ -1,123 +1,124 @@
 shop_conditions:
   wood_2x4:
     spec: "スギ無等級 2×4 (38x89)"
-    status: "TBD: 現地購入予定。購入店舗・在庫長・切断代は未確定。"
+    display_name: "材木（2×4）"
+    status: "TBD: 現地購入予定。購入店舗・在庫長・切りしろ（切断代）は未確定。"
     stock_length_mm: null
     cut_service: null
     kerf_mm: null
+    kerf_count_rule: "n_minus_1"
+    end_trim_mm: null
     min_cut_length_mm: null
     tolerance_mm: null
   pipe_stk500:
     spec: "STK500 単管（φ48.6×t2.4）"
-    status: "TBD: 切断サービス有無・在庫長・カンナ代未確定。"
+    display_name: "鋼管（STK500 単管）"
+    status: "TBD: 切断サービス有無・在庫長・切りしろ（切断代）は未確定。"
     stock_length_mm: null
     cut_service: null
     kerf_mm: null
+    kerf_count_rule: "n_minus_1"
+    end_trim_mm: null
     min_cut_length_mm: null
     tolerance_mm: null
 
+# 補完部品は数量を params から導出する式で定義する。直接数値が必要な箇所は
+# generator.py 内で quantity_basis 「専門家指定値（要確認）」として明示する。
 parts:
-  - part_id: "BOM-006"
+  - part_id: "C01"
     category: "クランプ"
     name: "直交クランプ"
     spec: "仮設単管用直交クランプ"
-    qty: 4
+    qty: null
     unit: "pcs"
     stock_key: ""
     notes: "P3桁と支柱の直交接合に使用。params/materials.yaml 許容滑動荷重 4.9 kN。"
 
-  - part_id: "BOM-007"
-    category: "ブレース"
-    name: "X-Z面内斜めブレース（前側）"
-    spec: "STK500 単管（φ48.6×t2.4）"
-    cut_length_mm: null
-    qty: 1
-    unit: "pcs"
-    stock_key: "pipe_stk500"
-    notes: >
-      桁行方向（X-Z面内）風荷重 0.49 kN 抵抗用。
-      長さは model から sqrt((P3支持間距離)^2 + 軒高^2) で導出。
-
-  - part_id: "BOM-008"
-    category: "ブレース"
-    name: "X-Z面内斜めブレース（後側）"
-    spec: "STK500 単管（φ48.6×t2.4）"
-    cut_length_mm: null
-    qty: 1
-    unit: "pcs"
-    stock_key: "pipe_stk500"
-    notes: >
-      桁行方向（X-Z面内）風荷重 0.49 kN 抵抗用。
-      長さは model から sqrt((P3支持間距離)^2 + 棟高^2) で導出。
-
-  - part_id: "BOM-009"
+  - part_id: "C02"
     category: "クランプ"
     name: "自在クランプ"
     spec: "仮設単管用自在クランプ"
-    qty: 4
+    qty: null
     unit: "pcs"
     stock_key: ""
-    notes: "X-Z面内斜めブレースの両端接合に使用。params/materials.yaml 許容滑動荷重 3.43 kN。"
+    notes: "X-Z面内斜めブレース P7 の両端接合に使用。params/materials.yaml 許容滑動荷重 3.43 kN。"
 
-  - part_id: "BOM-010"
+  - part_id: "P7"
+    category: "ブレース"
+    name: "X-Z面内斜めブレース"
+    spec: "STK500 単管（φ48.6×t2.4）"
+    cut_length_mm: null
+    qty: null
+    unit: "pcs"
+    stock_key: "pipe_stk500"
+    notes: "桁行方向（X-Z面内）風荷重抵抗用。長さ導出式は暫定：P3支持点間の水平距離と前後柱の平均高さから sqrt(dx^2 + h^2) を仮定。実際の取り付け位置・高さ・列は未確認。専門家確認後に修正。"
+
+  - part_id: "B01"
     category: "基礎"
-    name: "固定ベース"
-    spec: "単管受け固定ベース（溶接足付）"
-    qty: 4
+    name: "単管固定ベース"
+    spec: "単管受け固定ベース"
+    qty: null
     unit: "pcs"
     stock_key: ""
-    notes: "各支柱脚部に設置。引抜き 1.80 kN 抵抗のためアンカーまたは重りと併用。"
+    notes: "各支柱脚部に設置。引抜き 1.80 kN は概算値で専門家確認前。アンカーまたは重りと併用要確認。"
 
-  - part_id: "BOM-011"
+  - part_id: "B02"
     category: "基礎"
-    name: "アンカーボルト"
-    spec: "M10 化学アンカーまたは膨張アンカー"
-    qty: 8
-    unit: "pcs"
-    stock_key: ""
-    notes: "固定ベース1個あたり2本、引抜き耐力 2.0 kN/本以上を想定。コンクリート重量おもりと代替可。"
-
-  - part_id: "BOM-012"
-    category: "基礎"
-    name: "コンクリートおもり"
-    spec: "鉄筋入りコンクリートブロック"
-    qty: 4
-    unit: "pcs"
-    stock_key: ""
-    notes: "50 kg/pc × 4 pc = 200 kg 以上。アンカーと代替可。重りは滑り止めを併用。"
-
-  - part_id: "BOM-013"
-    category: "ブロック"
-    name: "両側ずれ止めブロック"
-    spec: "スギ 2×4 短尺（寸法 TBD）"
-    qty: 8
-    unit: "pcs"
-    stock_key: ""
-    notes: "各支柱脚部の前後両側に設置。case1 で発生した 602.3 N·m 脚部モーメントを抑制。"
-
-  - part_id: "BOM-014"
-    category: "締結具"
-    name: "ずれ止めブロック固定ビス"
-    spec: "M8×40 ラグスクリューまたは同等作用の木ねじ"
-    qty: 16
-    unit: "pcs"
-    stock_key: ""
-    notes: "ずれ止めブロック1個あたり2本。params/materials.yaml の締結具数値確定後に本数調整。"
-
-  - part_id: "BOM-015"
-    category: "屋根材"
-    name: "屋根板"
-    spec: "ガルバリウム鋼板（仮）"
-    qty: 2
-    unit: "m2"
-    stock_key: ""
-    notes: "水平投影屋根面積 1.272 m2 + 納まり・オーバーハング見込。params/materials.yaml 板厚は未確定。"
-
-  - part_id: "BOM-016"
-    category: "締結具"
-    name: "屋根板固定ビス"
-    spec: "ガルバリウム鋼板用ドリルスクリュー"
-    qty: 1
+    name: "基礎固定部材"
+    spec: "要求仕様：引抜き耐力 2.0 kN 以上のアンカー、または総重量 200 kg 以上のおもり（製品仕様 TBD）"
+    qty: null
     unit: "set"
     stock_key: ""
-    notes: "屋根板と垂木の接合用。板厚・ビスピッチ確定後に本数修正。"
+    notes: "固定ベース B01 への基礎固定一式。具体的な製品仕様・本数は専門家確認後に決定。"
+
+  - part_id: "W03"
+    category: "ブロック"
+    name: "ズレ止めブロック"
+    spec: "スギ 2×4 短尺 120 mm"
+    cut_length_mm: 120.0
+    qty: null
+    unit: "pcs"
+    stock_key: ""
+    notes: "各支柱脚部の前後両側に設置。case2 のピン拘束・支柱根元モーメント防止のため必須。"
+
+  - part_id: "TC01"
+    category: "クランプ"
+    name: "垂木止めクランプ"
+    spec: "固定型（自在型不可）。幅38×せい89 適合要確認"
+    qty: null
+    unit: "pcs"
+    stock_key: ""
+    notes: "各垂木の前後 2端に固定型垂木止めクランプを使用。自在型は使用不可。"
+
+  - part_id: "F01"
+    category: "締結具"
+    name: "構造用木ネジ・ボルト一式"
+    spec: "木ネジ、ボルト、ナット、ワッシャー等"
+    qty: null
+    unit: "pcs"
+    stock_key: ""
+    notes: "W03、屋根板等の締結一式。下穴必須。屋根板のビス本数は屋根面積 ÷ ビスの負担面積から導出するが、ビスの負担面積は専門家指定値（要確認）。数量は確定後に計算する。"
+
+assumptions:
+  p1_p2_cut_length:
+    description: "P1 前側支柱 / P2 後側支柱の切り出し長"
+    note: "現状では構造寸法（eave_height_mm / ridge_height_mm）を切り出し長とする。ベース高さ・クランプ位置等の補正が必要かは未確認（null 可）。補正値は推測で決めず、専門家確認後に入力する。"
+    correction_mm: null
+  cut_list:
+    description: "カットリストの計算前提"
+    kerf_count_rule: "n_minus_1"
+    kerf_count_note: "1 本の定尺から n 個の切り出しを行う場合、切りしろは (n-1) 回分とする。最後の端面は端材（remnant）に含める。"
+    end_trim_mm: null
+    end_trim_note: "定尺の端面処理分（両端カット・面取り等）は end_trim_mm として指定する。null の場合は端面処理ロスを考慮しない。"
+  fastener_pitch:
+    description: "屋根板ビスの負担面積"
+    pitch_m2_per_screw: null
+    note: "屋根板 1 本あたりの負担面積 [m²/本]。専門家指定値（要確認）。null のため F01 数量は未確定。"
+  p7_brace:
+    description: "P7 斜めブレースの取り付け位置仮定"
+    attached_bay: null
+    height_start_mm: null
+    height_end_mm: null
+    note: "暫定：P3支持点間の水平距離と前後柱の平均高さから sqrt(dx^2 + h^2) で長さを計算。実際の取り付け列・高さは未確認。専門家確認後に修正。"
+
+fastener_margin_ratio: 1.2
