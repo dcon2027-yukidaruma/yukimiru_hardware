@@ -106,10 +106,10 @@ jobs:
               fi
               ;;
             *)
-              # builder/*, feat/*, fix/* などは oracle と scripts を変更禁止
-              PROTECTED=$(echo "${CHANGED_FILES}" | grep -E '^(tests/oracle/|scripts/)' || true)
+              # builder/*, feat/*, fix/* などは保護対象パスを変更禁止
+              PROTECTED=$(echo "${CHANGED_FILES}" | grep -E '^(cae/|tests/oracle/|params/|tests/test_phase1\.py$|phase1/|scripts/)' || true)
               if [ -n "${PROTECTED}" ]; then
-                echo "ERROR: Builder cannot modify protected paths (tests/oracle/, scripts/):"
+                echo "ERROR: Builder cannot modify protected paths (cae/, tests/oracle/, params/, tests/test_phase1.py, phase1/, scripts/):"
                 echo "${PROTECTED}"
                 exit 1
               fi
