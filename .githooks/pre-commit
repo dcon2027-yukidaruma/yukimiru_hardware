@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${ALLOW_PROTECTED:-0}" = "1" ]; then
+  exit 0
+fi
+
+PROTECTED_REGEX='^(cae/|tests/oracle/|params/|tests/test_phase1\.py$|phase1/)'
+CHANGED=$(git diff --cached --name-only | grep -E "$PROTECTED_REGEX" || true)
+
+if [ -n "$CHANGED" ]; then
+  echo "ERROR: 保護対象ファイルへの変更がステージされています:" >&2
+  echo "$CHANGED" >&2
+  echo "意図的な変更の場合は ALLOW_PROTECTED=1 git commit ... を使用してください。" >&2
+  exit 1
+fi
