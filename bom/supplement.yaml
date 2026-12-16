@@ -1,0 +1,123 @@
+shop_conditions:
+  wood_2x4:
+    spec: "スギ無等級 2×4 (38x89)"
+    status: "TBD: 現地購入予定。購入店舗・在庫長・切断代は未確定。"
+    stock_length_mm: null
+    cut_service: null
+    kerf_mm: null
+    min_cut_length_mm: null
+    tolerance_mm: null
+  pipe_stk500:
+    spec: "STK500 単管（φ48.6×t2.4）"
+    status: "TBD: 切断サービス有無・在庫長・カンナ代未確定。"
+    stock_length_mm: null
+    cut_service: null
+    kerf_mm: null
+    min_cut_length_mm: null
+    tolerance_mm: null
+
+parts:
+  - part_id: "BOM-006"
+    category: "クランプ"
+    name: "直交クランプ"
+    spec: "仮設単管用直交クランプ"
+    qty: 4
+    unit: "pcs"
+    stock_key: ""
+    notes: "P3桁と支柱の直交接合に使用。params/materials.yaml 許容滑動荷重 4.9 kN。"
+
+  - part_id: "BOM-007"
+    category: "ブレース"
+    name: "X-Z面内斜めブレース（前側）"
+    spec: "STK500 単管（φ48.6×t2.4）"
+    cut_length_mm: null
+    qty: 1
+    unit: "pcs"
+    stock_key: "pipe_stk500"
+    notes: >
+      桁行方向（X-Z面内）風荷重 0.49 kN 抵抗用。
+      長さは model から sqrt((P3支持間距離)^2 + 軒高^2) で導出。
+
+  - part_id: "BOM-008"
+    category: "ブレース"
+    name: "X-Z面内斜めブレース（後側）"
+    spec: "STK500 単管（φ48.6×t2.4）"
+    cut_length_mm: null
+    qty: 1
+    unit: "pcs"
+    stock_key: "pipe_stk500"
+    notes: >
+      桁行方向（X-Z面内）風荷重 0.49 kN 抵抗用。
+      長さは model から sqrt((P3支持間距離)^2 + 棟高^2) で導出。
+
+  - part_id: "BOM-009"
+    category: "クランプ"
+    name: "自在クランプ"
+    spec: "仮設単管用自在クランプ"
+    qty: 4
+    unit: "pcs"
+    stock_key: ""
+    notes: "X-Z面内斜めブレースの両端接合に使用。params/materials.yaml 許容滑動荷重 3.43 kN。"
+
+  - part_id: "BOM-010"
+    category: "基礎"
+    name: "固定ベース"
+    spec: "単管受け固定ベース（溶接足付）"
+    qty: 4
+    unit: "pcs"
+    stock_key: ""
+    notes: "各支柱脚部に設置。引抜き 1.80 kN 抵抗のためアンカーまたは重りと併用。"
+
+  - part_id: "BOM-011"
+    category: "基礎"
+    name: "アンカーボルト"
+    spec: "M10 化学アンカーまたは膨張アンカー"
+    qty: 8
+    unit: "pcs"
+    stock_key: ""
+    notes: "固定ベース1個あたり2本、引抜き耐力 2.0 kN/本以上を想定。コンクリート重量おもりと代替可。"
+
+  - part_id: "BOM-012"
+    category: "基礎"
+    name: "コンクリートおもり"
+    spec: "鉄筋入りコンクリートブロック"
+    qty: 4
+    unit: "pcs"
+    stock_key: ""
+    notes: "50 kg/pc × 4 pc = 200 kg 以上。アンカーと代替可。重りは滑り止めを併用。"
+
+  - part_id: "BOM-013"
+    category: "ブロック"
+    name: "両側ずれ止めブロック"
+    spec: "スギ 2×4 短尺（寸法 TBD）"
+    qty: 8
+    unit: "pcs"
+    stock_key: ""
+    notes: "各支柱脚部の前後両側に設置。case1 で発生した 602.3 N·m 脚部モーメントを抑制。"
+
+  - part_id: "BOM-014"
+    category: "締結具"
+    name: "ずれ止めブロック固定ビス"
+    spec: "M8×40 ラグスクリューまたは同等作用の木ねじ"
+    qty: 16
+    unit: "pcs"
+    stock_key: ""
+    notes: "ずれ止めブロック1個あたり2本。params/materials.yaml の締結具数値確定後に本数調整。"
+
+  - part_id: "BOM-015"
+    category: "屋根材"
+    name: "屋根板"
+    spec: "ガルバリウム鋼板（仮）"
+    qty: 2
+    unit: "m2"
+    stock_key: ""
+    notes: "水平投影屋根面積 1.272 m2 + 納まり・オーバーハング見込。params/materials.yaml 板厚は未確定。"
+
+  - part_id: "BOM-016"
+    category: "締結具"
+    name: "屋根板固定ビス"
+    spec: "ガルバリウム鋼板用ドリルスクリュー"
+    qty: 1
+    unit: "set"
+    stock_key: ""
+    notes: "屋根板と垂木の接合用。板厚・ビスピッチ確定後に本数修正。"
