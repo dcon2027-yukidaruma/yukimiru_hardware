@@ -20,22 +20,32 @@ class Metadata(BaseModel):
 
 
 class Structure(BaseModel):
-    overall_width: Optional[float] = None
-    overall_length: Optional[float] = None
-    eave_height: Optional[float] = None
-    roof_pitch_deg: Optional[float] = None
-    bay_spacing: Optional[float] = None
-    purlin_spacing: Optional[float] = None
+    overall_width_mm: float = Field(..., gt=0)
+    overall_length_mm: float = Field(..., gt=0)
+    roof_area_m2: float = Field(..., gt=0)
+    roof_pitch_deg: float = Field(..., gt=0)
+    eave_height_mm: float = Field(..., ge=0)
+    ridge_height_mm: float = Field(..., ge=0)
+    bay_spacing_mm: float = Field(..., gt=0)
+    p3_length_mm: float = Field(..., gt=0)
+    p3_support_locations_x_mm: list[float] = Field(..., min_length=1)
+    p3_overhang_each_end_mm: float = Field(..., ge=0)
+    purlin_locations_x_mm: list[float] = Field(..., min_length=1)
+    purlin_span_mm: float = Field(..., gt=0)
+    purlin_load_span_mm: float = Field(..., gt=0)
+    purlin_eave_overhang_mm: float = Field(..., ge=0)
+    purlin_ridge_overhang_mm: float = Field(..., ge=0)
     base_frame: dict[str, Any] = Field(default_factory=dict)
     roof_panel: dict[str, Any] = Field(default_factory=dict)
 
 
 class Loads(BaseModel):
-    dead_load_kn_m2: Optional[float] = None
-    live_load_kn_m2: Optional[float] = None
-    snow_load_kn_m2: Optional[float] = None
-    wind_speed_ms: Optional[float] = None
-    point_test_load_kn: Optional[float] = None
+    dead_load_kn_m2: Optional[float] = Field(default=None, ge=0)
+    live_load_kn_m2: Optional[float] = Field(default=None, ge=0)
+    snow_load_kn_m2: Optional[float] = Field(default=None, ge=0)
+    wind_speed_ms: Optional[float] = Field(default=None, ge=0)
+    point_test_load_kn: Optional[float] = Field(default=None)
+    total_roof_load_n: Optional[float] = Field(default=None)
 
 
 class Tolerances(BaseModel):
@@ -50,6 +60,7 @@ class ProjectSpec(BaseModel):
     structure: Structure
     loads: Loads
     tolerances: Tolerances
+    purlin_tributary_widths_mm: list[float] = Field(..., min_length=1)
     notes: str = ""
 
 
@@ -58,6 +69,14 @@ class Material(BaseModel):
     density: Optional[float] = None
     young_modulus: Optional[float] = None
     yield_strength: Optional[float] = None
+    allowable_bending_stress_mpa: Optional[float] = Field(default=None, gt=0)
+    allowable_shear_stress_mpa: Optional[float] = Field(default=None, gt=0)
+    allowable_slip_force_n: Optional[float] = Field(default=None, gt=0)
+    poisson_ratio: Optional[float] = Field(default=None, ge=0, le=0.5)
+    rectangular_width_mm: Optional[float] = Field(default=None, gt=0)
+    rectangular_height_mm: Optional[float] = Field(default=None, gt=0)
+    circular_diameter_mm: Optional[float] = Field(default=None, gt=0)
+    circular_thickness_mm: Optional[float] = Field(default=None, gt=0)
     thickness_mm: Optional[float] = None
     notes: str = ""
 
