@@ -1,118 +1,68 @@
-# DCON2027 屋外模擬屋根実験装置（Phase1）
+# DCON2027 屋外模擬屋根実験装置（Phase 1）
 
-DCON2027 に向けた「屋外模擬屋根実験装置」のハードウェア設計・構造解析（CAE）・検証用モノレポです。
+屋外模擬屋根実験装置の設計パラメータ、3D 梁構造解析、Phase 1 架台の検証、部品表を管理するリポジトリです。設計は進行中であり、解析結果や生成した部品表だけで実機の安全性・発注内容が確定するものではありません。
 
-現在、**CAE 構造解析コア（3D オイラー・ベルヌーイ梁 FEM ソルバー・積雪荷重変換・断面力/応力/座屈/クランプ滑り照査）の実装およびオラクルテストによる検証**まで完了しており、コアエンジンの厳密監査（Critic 監査）と Phase 1 架台の設計確定・部品発注に向けた準備を進めています。
+## 現在の構成
 
-## ディレクトリ構成
+- `params/`：架台寸法・荷重、材料物性と Pydantic スキーマ。未確定値は `null` またはプレースホルダーとして管理します。
+- `cae/`：3D オイラー・ベルヌーイ梁 FEM、等分布荷重・積雪荷重変換、応力・座屈・せん断・クランプ滑り・全体安定性の照査、汎用ベンチマーク。
+- `phase1/`：代替案 B の架台モデル構築と、2 種類の支持条件による解析・レポート生成。
+- `bom/`：部品マスタ、補完部品・購入条件、case2 の架台モデルに基づく BOM・切断リスト生成。
+- `tests/`：設定、梁ソルバー、荷重・照査、Phase 1、BOM のテスト。`tests/oracle/` に独立参照を用いたオラクルテストがあります。
+- `cad/`：CAD 成果物用のディレクトリ。現在は `.gitkeep` のみです。
+- `docs/`：CAE 仕様、プロジェクトの背景、Google Drive 連携案内。
+- `.github/workflows/hardware-ci.yml`：テスト、静的チェック、ベンチマーク、PR のパス制限。
 
-```text
-.
-├── README.md
-├── pyproject.toml              # Python パッケージ設定・依存関係（dev: pytest, ruff, mypy, hypothesis）
-├── params/                     # 設計パラメータ（YAML + Pydantic v2 スキーマ）
-│   ├── project_spec.yaml       # プロジェクト・構造・荷重・公差の設定
-│   ├── materials.yaml          # 材料マスタ
-│   └── schema.py               # YAML 検証スキーマ
-├── cad/                        # CAD ファイル格納用
-├── cae/                        # CAE 構造解析コア（FEM ソルバー・荷重変換・各種照査）
-├── bom/                        # 部品表
-│   └── parts_master.csv
-├── tests/                      # 自動テスト
-│   ├── test_config.py          # YAML スキーマ・BOM 検証
-│   └── oracle/                 # 独立参照実装によるオラクルテスト（不変性・応力極値・積雪 7,680 パターン等）
-├── docs/                       # ドキュメント
-│   ├── cae_pipeline_spec.md    # CAE パイプライン仕様書
-│   └── drive_bridge.md         # Google Drive 連携案内
-└── .github/workflows/
-    └── hardware-ci.yml         # CI パイプライン（テスト・Linter・ロール別パス制限チェック）
+解析式と合否基準は [CAE パイプライン仕様](docs/cae_pipeline_spec.md) を参照してください。開発時の制約は [AGENTS.md](AGENTS.md) に記載しています。
 
-```
+## セットアップ・検証
 
-## クイックスタート
+Python 3.10 以上を使用します。以下はリポジトリのルートで実行します。
 
 ```bash
-# 依存インストール（開発・テスト用依存を含む）
 python -m pip install -e ".[dev]"
-
-# テスト実行
-pytest -q
-
-# オラクルテスト実行
-pytest tests/oracle -q
-
-# Linter
 python -m ruff check .
-
+python -m pytest -v
 ```
 
-## Phase 1 架台の設計方針
+オラクルテストのみを実行する場合：
 
-架台組立製作図面集（Rev.6.2）の構造検討結果を受け、Phase 1 架台は以下の仕様（**代替案B**）で進めます。
-
-* **支持方式（中段 P3 の廃止・2点支持化）**: 既存の P6 筋交い位置では中段 P3 と 245 mm 離れて接合不能であるため、中段 P3 を削除し、前段・後段 P3 の 2 列による静定支持とする（将来の荷重センサ計測における反力解釈の単純化とコスト削減を両立）。
-* **垂木サイズアップ**: 中段 P3 なしでも許容曲げ応力度を満たすため、垂木を 45×45 から **2×4（38×89、せい 89 mm）** へ変更する。
-* **垂木と単管の接合補強**: 勾配 32.0° では摩擦のみで流れ方向荷重を保持できないため、垂木止めクランプ（TC01）は **固定型** を指定し、前段・後段 P3 水上側に **ズレ止めブロック** を追加する。全数発注前に 2×4 材への TC01 適合確認および 1 組の試組み載荷確認（流れ方向 1.0 kN・10 分間）を実施する。
-
-## 設計パラメータについて
-
-* `params/project_spec.yaml` : 構造寸法・荷重・公差などの設計条件を管理します。
-* `params/materials.yaml` : 使用材料の物性値マスタです。
-* `params/schema.py` : 上記 YAML を読み込み Pydantic v2 で検証します。
-
-## CI / 検証
-
-GitHub Actions で以下を実行します。
-
-* `pytest` による自動テスト（設定検証・CAE 単体テスト・`tests/oracle/` オラクルテスト）
-* `ruff` による静的チェック
-* YAML のスキーマ検証・BOM CSV の読み込み確認
-* 作業ブランチ種別に応じたロール別パス制限チェック
-
-## Google Drive 連携
-
-CAD/CAE 成果物の重いバイナリは Git 管理せず、Google Drive と連携することを想定しています。
-詳細は [`docs/drive_bridge.md`](https://www.google.com/search?q=docs/drive_bridge.md) を参照してください。
-
-## 現在の進捗とロードマップ
-
-### 完了済み
-
-* リポジトリ骨格・YAML スキーマ・CI パイプライン構築
-* CAE コアエンジン（`cae/`）の実装（3D 梁 FEM・積雪荷重変換・断面力/最大応力・座屈・滑り・安定性照査）
-* 独立参照実装に基づくオラクルテスト（`tests/oracle/`）の整備・変異テストによる検出力確認・`main` マージ
-* Phase 1 架台の構造検討および支持方式の方針決定（代替案B）
-
-### 現在進行中
-
-* **CAE コアの Critic 監査およびバグ修正**: `docs/cae_pipeline_spec.md` と `cae/` 実装を突き合わせた厳密監査を行い、再現確認されたバグを修正して数値計算の土台を確定する。
-
-### 今後の展望
-
-1. **Phase 1 架台の設計確定・部品発注**
-* 代替案B（2×4 垂木・2点支持・ズレ止めブロック）の図面反映および `params/`・`bom/` 更新
-* 確定した CAE コアによる架台モデルの照合検証（応力・反力・想定ひずみレンジ確認）
-* TC01 の 2×4 適合確認・試組み載荷確認（1.0 kN）を経て部品発注
-
-
-2. **CAE パイプラインの E2E 実装（入力層・出力層）**
-* 入力層：`params/` YAML / CAD パラメータからの `FrameModel` 自動構築、自重・積雪・風荷重および組み合わせ荷重ケースの一括生成
-* 出力層：全部材・クランプの検定比集約、最弱部位の特定、**限界積雪深の逆算**および JSON / レポート出力 API
-* 入力〜判定まで一気通貫の E2E テスト整備
-
-
-3. **計測・推論システムとの統合**
-* 実機架台のセンサ計測値（距離・温湿度・ひずみ等）および画像推論（YOLO）による積雪深・荷重推定値と CAE 判定エンジンを連携し、リアルタイムな危険度評価パイプラインを構築する。
-
-
-
-## ステータス
-
-* Phase: 1（CAE コア検証・架台設計確定フェーズ）
-* Status: in-progress
-
+```bash
+python -m pytest tests/oracle -v
 ```
 
-ディレクトリ構成の `docs/cae_pipeline_spec.md` や `.github/workflows/hardware-ci.yml` の説明は、実ファイルのパスと食い違いがあれば合わせて微調整してそのまま上書きすればよい。
+汎用 CAE ベンチマークは Markdown と JSON を出力します。
 
+```bash
+python -m cae.benchmark --output-md artifacts/benchmark_report.md --output-json artifacts/benchmark_report.json
 ```
+
+## Phase 1 の解析・部品表
+
+現在の `params/` は代替案 B（中段 P3 なし、前後 P3 による支持、2×4 垂木、ズレ止めブロック）を記述しています。`phase1/` では前端ピン・後端ローラー相当の `case1` と両端ピンの `case2` をモデル化し、反力、垂木・P3 の応力、支柱クランプの照査などを出力します。
+
+```bash
+python -m phase1.verify
+python -m bom.generator
+```
+
+- Phase 1 解析：`artifacts/phase1_report.md`、`artifacts/phase1_report.json`
+- BOM・切断リスト：`artifacts/bom.csv`、`artifacts/bom.md`、`artifacts/cut_list.csv`、`artifacts/cut_list.md`
+
+BOM は `params/`、`bom/supplement.yaml` と `case2` モデルを使用します。材料の在庫長・切断代など未確定の購入条件や、暫定寸法・数量の根拠は出力を確認してください。`artifacts/` は Git 管理対象外です。上記コマンドはリポジトリ内から実行してください。現在のパッケージ設定では `bom` が配布パッケージの検出対象に含まれていません。
+
+## 未確定事項・今後の作業
+
+- 屋根材の物性・厚さ、風荷重などの `null` とプレースホルダーを含む設計条件は未確定です。専門家確認なしに確定値として扱わないでください。
+- BOM の購入条件、ブレースの取付位置・長さなどには未確定または暫定の項目があります。発注前に図面、数量、接合方法を確認してください。
+- 垂木止めクランプの 2×4 材への適合、ズレ止め方法、試組み・載荷確認が必要です。
+- Phase 1 モデル・照査結果の妥当性確認と CAE コアの監査を継続します。すべての荷重ケースや実機の安全性を検証済みとは扱いません。
+- 入力から荷重ケース生成、全部材・接合部の集約判定、限界積雪深の逆算までの汎用 E2E パイプラインや、計測・推論システムとの統合は今後の課題です。
+
+## CI と成果物
+
+CI は `main`、`develop`、`feat/**`、`oracle/**`、`builder/**`、`critic/**` への push、`main`・`develop` 宛ての PR、手動実行を対象とします。`ruff`、全テスト、ベンチマーク、YAML・CSV の確認を行い、ベンチマークのレポートを成果物として保存します。CAD/CAE バイナリや FreeCAD/OpenFOAM の検証はプレースホルダーです。
+
+PR のロール別パス制限では、`oracle/*` は `tests/oracle/`・`scripts/`・`docs/` のみ変更可能で、`critic/*` は追跡ファイルの変更を禁止します。それ以外のブランチは `cae/`、`tests/oracle/`、`params/`、`tests/test_phase1.py`、`phase1/`、`scripts/` を変更できません。現在の CI 制限は [開発オーケストレーション規約](.clinerules/00-orchestration.md) の Builder による `cae/` 修正手順と衝突するため、対象変更の PR 前に運用を確認してください。
+
+大容量の CAD/CAE バイナリは Git ではなく Google Drive で管理する方針です。詳細は [Google Drive 連携案内](docs/drive_bridge.md) を参照してください。
