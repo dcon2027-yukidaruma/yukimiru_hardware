@@ -13,6 +13,8 @@ from params.schema import load_materials, load_project_spec
 
 ROOT = Path(__file__).resolve().parent.parent
 Point = tuple[float, float, float]
+# Absolute tolerance for coordinate conversion and geometric coincidence, in metres.
+COORDINATE_TOLERANCE_M = 1e-9
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,15 @@ class Line:
     @property
     def length_m(self) -> float:
         return math.dist(self.start_m, self.end_m)
+
+
+@dataclass(frozen=True)
+class Hardware:
+    id: str
+    kind: str
+    source: str
+    target: str
+    point_m: Point
 
 
 @dataclass(frozen=True)
@@ -44,6 +55,7 @@ class DrawingGeometry:
     spf_height_m: float = 0.0
     roof_surface_m: tuple[Point, ...] = ()
     roof_width_m: float = 0.0
+    hardware: tuple[Hardware, ...] = ()
 
 
 def _point(value) -> Point:
@@ -73,8 +85,12 @@ def build_geometry(spec, provisional_geometry: dict, *, materials=None, spf=None
     lines = []
     feet = []
     connections = []
-    # Absolute tolerance in metres for floating-point coordinate conversions only.
-    tolerance_m = 1e-9
+    hardware = []
+    tolerance_m = COORDINATE_TOLERANCE_M
+    expected_columns = {f"{end}_{side}" for end in ("front", "rear")
+                        for side in ("left", "right")}
+    if set(columns) != expected_columns:
+        raise ValueError("columns must contain exactly the front and rear left and right columns")
     p3_length_m = s.p3_length_mm / 1000
     support_m = tuple(value / 1000 for value in s.p3_support_locations_x_mm)
     if (not math.isfinite(p3_length_m) or p3_length_m <= 0 or len(support_m) != 2
@@ -91,6 +107,9 @@ def build_geometry(spec, provisional_geometry: dict, *, materials=None, spf=None
         lines.append(Line(f"{part}_{name}", part, base, top))
         feet.append((f"B01_{name}", base))
         connections.append((f"C01?_{name}", top))
+        end = name.split("_")[0]
+        hardware.append(Hardware(f"C01?_{name}", "C01", f"P3_{end}",
+                                 f"{part}_{name}", top))
     p3_lines = []
     for end in ("front", "rear"):
         left = _point(columns[f"{end}_left"]["top_m"])
@@ -117,26 +136,57 @@ def build_geometry(spec, provisional_geometry: dict, *, materials=None, spf=None
     ridge_m = s.purlin_ridge_overhang_mm / 1000
     if not all(math.isfinite(value) and value >= 0 for value in (eave_m, ridge_m)):
         raise ValueError("purlin overhangs must be finite and nonnegative")
+    purlin_locations_m = []
     for index, x_mm in enumerate(s.purlin_locations_x_mm, 1):
         x_m = x_mm / 1000
         if (not math.isfinite(x_m) or any(
                 x_m < line.start_m[0] - tolerance_m or x_m > line.end_m[0] + tolerance_m
                 for line in p3_lines)):
             raise ValueError("purlin location must be finite and within both P3 members")
+        if any(math.isclose(x_m, previous_m, rel_tol=0, abs_tol=tolerance_m)
+               for previous_m in purlin_locations_m):
+            raise ValueError("purlin locations must not coincide")
+        purlin_locations_m.append(x_m)
         a = (x_m, front[1], front[2])
         b = (x_m, rear[1], rear[2])
         connections.extend(((f"TC01?_W02_{index}_front", a),
                             (f"TC01?_W02_{index}_rear", b)))
+        for end, point in (("front", a), ("rear", b)):
+            hardware.append(Hardware(f"TC01?_W02_{index}_{end}", "TC01", f"P3_{end}",
+                                     f"W02_{index}_support", point))
         lines.append(Line(f"W02_{index}_support", "W02", a, b))
         lines.append(Line(f"W02_{index}_eave", "W02_extension",
                           (x_m, a[1] - eave_m * uy, a[2] - eave_m * uz), a))
         lines.append(Line(f"W02_{index}_ridge", "W02_extension", b,
                           (x_m, b[1] + ridge_m * uy, b[2] + ridge_m * uz)))
     joints = []
+    brace_columns = {"side_left": ("front_left", "rear_left"),
+                     "side_right": ("front_right", "rear_right"),
+                     "rear": ("rear_left", "rear_right")}
     for name, pair in braces.items():
         a, b = map(_point, pair)
         lines.append(Line(f"P7_{name}", "P7", a, b))
         joints.extend(((f"C02_P7_{name}_1", a), (f"C02_P7_{name}_2", b)))
+        if name not in brace_columns:
+            raise ValueError(f"unknown brace topology: {name}")
+        def matches_column(point, column_name):
+            column = columns[column_name]
+            base, top = _point(column["base_m"]), _point(column["top_m"])
+            return (all(math.isclose(point[i], base[i], rel_tol=0, abs_tol=tolerance_m)
+                        for i in (0, 1))
+                    and base[2] - tolerance_m <= point[2] <= top[2] + tolerance_m)
+
+        first, second = brace_columns[name]
+        candidates = [(first, second), (second, first)]
+        matches = [pairing for pairing in candidates
+                   if all(matches_column(point, column)
+                          for point, column in zip((a, b), pairing))]
+        if len(matches) != 1:
+            raise ValueError(f"brace {name} endpoints must match distinct columns within their heights")
+        for index, (point, column) in enumerate(zip((a, b), matches[0]), 1):
+            part = "P1" if column.startswith("front_") else "P2"
+            hardware.append(Hardware(f"C02_P7_{name}_{index}?", "C02", f"P7_{name}",
+                                     f"{part}_{column}", point))
     anchor_points = []
     for name, value in anchors.items():
         anchor = _point(value)
@@ -177,7 +227,8 @@ def build_geometry(spec, provisional_geometry: dict, *, materials=None, spf=None
     return DrawingGeometry(tuple(lines), tuple(anchor_points), tuple(joints),
                            tuple(feet), tuple(connections), s.p3_length_mm / 1000,
                            s.purlin_load_span_mm / 1000, s.purlin_span_mm / 1000,
-                           eave_m, ridge_m, *dimensions_m, surface, roof_width_m)
+                           eave_m, ridge_m, *dimensions_m, surface, roof_width_m,
+                           tuple(hardware))
 
 
 STYLES = {
@@ -192,13 +243,55 @@ def _coordinate_text(point: Point) -> str:
     return f"({point[0] * 1000:.1f}, {point[1] * 1000:.1f}, GL {point[2] * 1000:.1f})"
 
 
+HARDWARE_STYLES = {"C01": ("D", "#004e9a"), "C02": ("o", "#b23a20"),
+                   "TC01": ("^", "#a15c00")}
+
+
 def _markers(geometry: DrawingGeometry):
     return [
         *((name, point, "s", "#1b4f72") for name, point in geometry.feet),
         *((f"B04?_{name}", point, "x", "#9352a0") for name, point in geometry.anchors),
-        *((f"{name}?", point, "o", "#b23a20") for name, point in geometry.brace_joints),
-        *((name, point, "^", "#a15c00") for name, point in geometry.connection_estimates),
+        *((f"{name}?", point, *HARDWARE_STYLES["C02"])
+          for name, point in geometry.brace_joints),
+        *((name, point, *HARDWARE_STYLES["C01" if name.startswith("C01") else "TC01"])
+          for name, point in geometry.connection_estimates),
     ]
+
+
+def _overlap_coordinate_mm(value_m: float) -> str:
+    """Format a model coordinate more finely than the coincidence tolerance."""
+    text = f"{value_m * 1000:.9f}".rstrip("0").rstrip(".")
+    return text if "." in text else f"{text}.0"
+
+
+def _hardware_overlaps(geometry: DrawingGeometry, view: str):
+    """Return maximal pairwise-coincident groups; tolerance is per coordinate in metres."""
+    records = geometry.hardware
+    points = [record.point_m if view == "3d" else project_point(record.point_m, view)
+              for record in records]
+    neighbors = [set() for _ in records]
+    for i, first in enumerate(points):
+        for j in range(i + 1, len(points)):
+            if all(math.isclose(a, b, rel_tol=0, abs_tol=COORDINATE_TOLERANCE_M)
+                   for a, b in zip(first, points[j])):
+                neighbors[i].add(j)
+                neighbors[j].add(i)
+    groups = []
+
+    def visit(group, candidates, excluded):
+        if not candidates and not excluded:
+            if len(group) > 1:
+                groups.append(sorted(group))
+            return
+        pivot = max(candidates | excluded, key=lambda i: len(candidates & neighbors[i]))
+        for index in sorted(candidates - neighbors[pivot]):
+            visit(group | {index}, candidates & neighbors[index], excluded & neighbors[index])
+            candidates.remove(index)
+            excluded.add(index)
+
+    visit(set(), set(range(len(records))), set())
+    groups.sort()
+    return [(points[group[0]], tuple(records[i].id for i in group)) for group in groups]
 
 
 def _label_groups(geometry: DrawingGeometry, view: str):
@@ -268,7 +361,7 @@ def _notes(geometry: DrawingGeometry, view: str | None = None) -> str:
     rows.extend(f"{name}?: {_coordinate_text(point)}" for name, point in geometry.brace_joints)
     rows.extend([
         "C01? / TC01? markers: estimated at model connection points;",
-        "physical hardware locations, types and quantities unverified.",
+        "physical hardware locations and actual quantities unverified.",
         "B03 dotted WIRE lines: assumed top-to-anchor, not verified B03 routing,",
         "length, quantity or hardware. B04 x: hypothetical, not field positions.",
         "Grey dashed roof diagonals: virtual analysis elements, NOT physical members.",
@@ -279,6 +372,25 @@ def _notes(geometry: DrawingGeometry, view: str | None = None) -> str:
         "W02 width along X, height normal to its slope: assumed orientation.",
         "No analysis; actual ends, interference and joint offsets unverified.",
     ])
+    rows.extend([
+        "Hardware inventory: user-supplied type mapping; each record is one item.",
+        "C01: orthogonal clamp; C02: swivel clamp; TC01: fixed rafter clamp.",
+        "NOT actual hardware shapes or installation details; No analysis.",
+        "Unverified: dimensions, eccentricity, actual locations, interference and performance.",
+        "Coincident model points remain separate records; physical quantities unverified.",
+        "Overlap coordinates are approximate model representatives, not surveyed accuracy.",
+        f"Grouping tolerance: {COORDINATE_TOLERANCE_M * 1000:g} mm per coordinate; "
+        "group members may differ.",
+    ])
+    for kind in HARDWARE_STYLES:
+        rows.append(f"{kind}: {sum(record.kind == kind for record in geometry.hardware)}")
+    rows.extend(f"{record.id}: {record.kind}; {record.source} -> {record.target}; "
+                f"{_coordinate_text(record.point_m)}" for record in geometry.hardware)
+    for overlap_view in ("front", "side", "plan", "3d"):
+        rows.append(f"{overlap_view.upper()} hardware overlaps (mm; projected except 3D):")
+        for point, ids in _hardware_overlaps(geometry, overlap_view):
+            coordinates = ", ".join(_overlap_coordinate_mm(value) for value in point)
+            rows.append(f"({coordinates}): {', '.join(ids)}")
     rows.append("Connection estimate coordinates (mm; hardware unverified):")
     rows.extend(f"{name}: {_coordinate_text(point)}"
                 for name, point in geometry.connection_estimates)
@@ -317,8 +429,12 @@ def _figure_notes(view: str) -> str:
         "B01/B04 mappings unconfirmed.",
         "B03 routing, length and quantity",
         "unverified; B04 positions hypothetical.",
-        "C01?/C02?/TC01? are estimates;",
-        "hardware and locations unverified.",
+        "C01/C02/TC01: schematic symbols;",
+        "NOT actual hardware or installation.",
+        "Symbols may overlap in this view;",
+        "separate records: see details.",
+        "Dimensions, eccentricity, locations,",
+        "interference and performance unverified.",
         "Grey diagonals: virtual, not physical.",
         *(["Matplotlib 3D depth is approximate;",
            "exact occlusion of intersecting objects",
@@ -612,12 +728,19 @@ def make_figure(geometry: DrawingGeometry, view: str):
             a, b = project_point(line.start_m, view), project_point(line.end_m, view)
             ax.plot((a[0], b[0]), (a[1], b[1]), color=color, linestyle=style,
                     linewidth=1.5)
-    for _, point, marker, color in _markers(geometry):
+    hardware_ids = {record.id for record in geometry.hardware}
+    for name, point, marker, color in _markers(geometry):
+        is_hardware = name in hardware_ids
+        size = {"D": 90, "o": 55, "^": 140}.get(marker, 24) if is_hardware else 24
+        options = ({"facecolors": "none", "edgecolors": color, "linewidths": 1.4}
+                   if is_hardware else {"color": color})
         if view == "3d":
-            ax.scatter(*point, marker=marker, s=24, color=color)
+            artist = ax.scatter(*point, marker=marker, s=size, **options)
         else:
             x, y = project_point(point, view)
-            ax.scatter(x, y, marker=marker, s=24, color=color, zorder=4)
+            artist = ax.scatter(x, y, marker=marker, s=size, zorder=4, **options)
+        if is_hardware:
+            artist.set_gid(name)
     labels = {"front": ("X (m)", "Z / GL (m)"), "side": ("Y (m)", "Z / GL (m)"),
               "plan": ("X (m)", "Y (m)")}
     if view == "3d":
@@ -632,8 +755,9 @@ def make_figure(geometry: DrawingGeometry, view: str):
         ax.set_aspect("equal", adjustable="box")
     ax.grid(True, alpha=0.3)
     ax.set_title(f"{view.upper()} | solid: members; dashed green: assumed W02 ends\n"
-                 "red: P7 / C02?   purple: wire / peg?   grey: virtual\n"
-                 "square: B01   x: B04?   circle: C02?   triangle: C01? / TC01?")
+                 "red: P7   purple: wire / peg?   grey: virtual\n"
+                 "square: B01   x: B04?   diamond: C01 orthogonal   "
+                 "circle: C02 swivel   triangle: TC01 fixed")
     fig.suptitle("INPUT GEOMETRY ONLY - PROVISIONAL - NOT A DESIGN DRAWING", fontsize=13)
     if geometry.roof_surface_m and view in {"plan", "3d"}:
         fig.text(0.68, 0.86, f"Roof width: {geometry.roof_width_m:.3f} m (input)",

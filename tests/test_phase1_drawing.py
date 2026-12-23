@@ -151,6 +151,13 @@ def test_p3_supports_can_be_at_member_ends_with_translated_origin():
                 point = list(column[key])
                 point[0] = x_m
                 column[key] = point
+    brace_columns = {"side_left": ("front_left", "rear_left"),
+                     "side_right": ("front_right", "rear_right"),
+                     "rear": ("rear_left", "rear_right")}
+    for name, endpoints in assumed["brace_endpoints_m"].items():
+        for index, column_name in enumerate(brace_columns[name]):
+            _, y_m, z_m = endpoints[index]
+            endpoints[index] = (assumed["columns"][column_name]["base_m"][0], y_m, z_m)
     spec.structure.purlin_locations_x_mm = [2000, 2000 + spec.structure.p3_length_mm]
     geometry = drawing.build_geometry(spec, assumed)
     for line in (line for line in geometry.lines if line.kind == "P3"):
@@ -165,6 +172,33 @@ def test_rejects_purlin_locations_outside_p3_or_nonfinite(x_mm):
     spec.structure.purlin_locations_x_mm = [x_mm]
     with pytest.raises(ValueError, match="purlin"):
         drawing.build_geometry(spec, assumed)
+
+
+@pytest.mark.parametrize("locations_mm", [
+    [500, 500],
+    [800, 200, 800],  # Non-adjacent duplicate in an unsorted input.
+    [500, 500 + drawing.COORDINATE_TOLERANCE_M * 1000 * 0.5],
+])
+def test_rejects_coincident_purlin_locations(locations_mm):
+    spec, assumed = fixture_geometry()
+    spec.structure.purlin_locations_x_mm = locations_mm
+    with pytest.raises(ValueError, match="purlin"):
+        drawing.build_geometry(spec, assumed)
+
+
+def test_distinct_nearby_purlins_preserve_input_order_and_hardware():
+    spec, assumed = fixture_geometry()
+    locations_mm = [800, 200, 200 + drawing.COORDINATE_TOLERANCE_M * 1000 * 2]
+    spec.structure.purlin_locations_x_mm = locations_mm
+    geometry = drawing.build_geometry(spec, assumed)
+    lines = [line for line in geometry.lines if line.kind == "W02"]
+    assert [line.id for line in lines] == [f"W02_{i}_support" for i in range(1, 4)]
+    assert [line.start_m[0] for line in lines] == [x / 1000 for x in locations_mm]
+    records = [record for record in geometry.hardware if record.kind == "TC01"]
+    assert [(record.id, record.target, record.point_m[0]) for record in records] == [
+        (f"TC01?_W02_{i}_{end}", f"W02_{i}_support", x / 1000)
+        for i, x in enumerate(locations_mm, 1) for end in ("front", "rear")
+    ]
 
 
 @pytest.mark.parametrize("field", ["purlin_eave_overhang_mm", "purlin_ridge_overhang_mm"])
@@ -183,6 +217,9 @@ def test_purlin_locations_at_translated_p3_ends_and_zero_overhang():
         for key in ("base_m", "top_m"):
             x_m, y_m, z_m = column[key]
             column[key] = (x_m + shift_m, y_m, z_m)
+    for endpoints in assumed["brace_endpoints_m"].values():
+        for index, (x_m, y_m, z_m) in enumerate(endpoints):
+            endpoints[index] = (x_m + shift_m, y_m, z_m)
     spec.structure.purlin_locations_x_mm = [shift_m * 1000,
                                             shift_m * 1000 + spec.structure.p3_length_mm]
     spec.structure.purlin_eave_overhang_mm = 0
@@ -726,6 +763,9 @@ def test_roof_surface_tracks_width_geometry_and_section():
         for key in ("base_m", "top_m"):
             x, y, z = column[key]
             column[key] = (x + 2, y, z + 0.2)
+    for endpoints in assumed["brace_endpoints_m"].values():
+        for index, (x_m, y_m, z_m) in enumerate(endpoints):
+            endpoints[index] = (x_m + 2, y_m, z_m + 0.2)
     spec.structure.purlin_locations_x_mm = [x + 2000 for x in spec.structure.purlin_locations_x_mm]
     changed = drawing.build_geometry(spec, assumed, spf={"width_mm": 60, "height_mm": 120})
     a, b, c, d = changed.roof_surface_m
@@ -877,3 +917,198 @@ def test_3d_figure_notes_disclose_depth_approximation():
     notes = drawing._figure_notes("3d")
     assert "depth" in notes.lower() and "approx" in notes.lower()
     assert "intersect" in notes.lower() and "not guaranteed" in notes.lower()
+
+
+def test_hardware_records_pairs_quantities_and_coincident_points():
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    records = geometry.hardware
+    assert Counter(record.kind for record in records) == {"C01": 4, "C02": 6, "TC01": 8}
+    assert len({record.id for record in records}) == 18
+    expected = {}
+    for name, column in assumed["columns"].items():
+        end = name.split("_")[0]
+        part = "P1" if end == "front" else "P2"
+        expected[f"C01?_{name}"] = ("C01", f"P3_{end}", f"{part}_{name}", column["top_m"])
+    for index, x_mm in enumerate(spec.structure.purlin_locations_x_mm, 1):
+        for end in ("front", "rear"):
+            point = (x_mm / 1000, *assumed["columns"][f"{end}_left"]["top_m"][1:])
+            expected[f"TC01?_W02_{index}_{end}"] = (
+                "TC01", f"P3_{end}", f"W02_{index}_support", point)
+    brace_columns = {"side_left": ("front_left", "rear_left"),
+                     "side_right": ("front_right", "rear_right"),
+                     "rear": ("rear_left", "rear_right")}
+    for name, columns in brace_columns.items():
+        for index, column in enumerate(columns, 1):
+            part = "P1" if column.startswith("front") else "P2"
+            expected[f"C02_P7_{name}_{index}?"] = (
+                "C02", f"P7_{name}", f"{part}_{column}",
+                assumed["brace_endpoints_m"][name][index - 1])
+    assert set(expected) == {record.id for record in records}
+    line_ids = {line.id for line in geometry.lines}
+    for record in records:
+        kind, source, target, point = expected[record.id]
+        assert (record.kind, record.source, record.target) == (kind, source, target)
+        assert {source, target} <= line_ids
+        assert record.point_m == pytest.approx(point)
+
+    spec.structure.purlin_locations_x_mm[0] = spec.structure.p3_support_locations_x_mm[0]
+    geometry = drawing.build_geometry(spec, assumed)
+    at_point = [record for record in geometry.hardware
+                if record.point_m == tuple(assumed["columns"]["front_left"]["top_m"])]
+    assert {record.id for record in at_point} >= {"C01?_front_left", "TC01?_W02_1_front"}
+    assert len(geometry.hardware) == 18
+
+
+def test_hardware_tracks_moved_inputs_and_details():
+    spec, assumed = fixture_geometry()
+    assumed["brace_endpoints_m"]["side_left"][0] = (0.1, 0.0, 0.2)
+    spec.structure.purlin_locations_x_mm[0] += 10
+    geometry = drawing.build_geometry(spec, assumed)
+    records = {record.id: record for record in geometry.hardware}
+    assert records["C02_P7_side_left_1?"].point_m == pytest.approx((0.1, 0, 0.2))
+    assert records["TC01?_W02_1_front"].point_m[0] == pytest.approx(
+        spec.structure.purlin_locations_x_mm[0] / 1000)
+    fewer = spec.model_copy(deep=True)
+    fewer.structure.purlin_locations_x_mm = fewer.structure.purlin_locations_x_mm[:2]
+    assert Counter(record.kind for record in drawing.build_geometry(fewer, assumed).hardware) == {
+        "C01": 4, "C02": 6, "TC01": 4}
+    details = drawing._details_text(geometry)
+    for record in geometry.hardware:
+        assert (f"{record.id}: {record.kind}; {record.source} -> {record.target}; "
+                f"{drawing._coordinate_text(record.point_m)}") in details
+    for kind, count in (("C01", 4), ("C02", 6), ("TC01", 8)):
+        assert f"{kind}: {count}" in details
+    assert "No analysis" in details
+    assert "NOT actual hardware shapes or installation details" in details
+    assert "dimensions, eccentricity, actual locations, interference and performance" in details
+
+
+@pytest.mark.parametrize("view", ["front", "side", "plan", "3d"])
+def test_hardware_rendering_legend_and_overlaps(view):
+    import matplotlib.pyplot as plt
+    from matplotlib.markers import MarkerStyle
+
+    spec, assumed = fixture_geometry()
+    spec.structure.purlin_locations_x_mm[0] = spec.structure.p3_support_locations_x_mm[0]
+    geometry = drawing.build_geometry(spec, assumed)
+    fig = drawing.make_figure(geometry, view)
+    try:
+        artists = {artist.get_gid(): artist for artist in fig.axes[0].collections
+                   if artist.get_gid()}
+        for record in geometry.hardware:
+            assert record.id in artists
+            artist = artists[record.id]
+            marker = MarkerStyle(drawing.HARDWARE_STYLES[record.kind][0])
+            expected_path = marker.get_path().transformed(marker.get_transform())
+            assert artist.get_paths()[0].vertices == pytest.approx(expected_path.vertices)
+            if view == "3d":
+                assert tuple(float(axis[0]) for axis in artist._offsets3d) == pytest.approx(
+                    record.point_m)
+            else:
+                assert tuple(artist.get_offsets()[0]) == pytest.approx(
+                    drawing.project_point(record.point_m, view))
+        assert len({drawing.HARDWARE_STYLES[kind][0] for kind in ("C01", "C02", "TC01")}) == 3
+        title = fig.axes[0].get_title()
+        assert all(kind in title for kind in ("C01", "C02", "TC01"))
+        notes = drawing._figure_notes(view)
+        assert "overlap" in notes.lower() and "NOT actual hardware" in notes
+        assert "performance" in notes and "No analysis" in notes
+        overlaps = drawing._hardware_overlaps(geometry, view)
+        assert any({"C01?_front_left", "TC01?_W02_1_front"} <= set(ids)
+                   for _, ids in overlaps)
+        details = drawing._details_text(geometry)
+        for _, ids in overlaps:
+            assert all(record_id in details for record_id in ids)
+    finally:
+        plt.close(fig)
+
+
+
+@pytest.mark.parametrize("brace", ["side_left", "side_right", "rear"])
+def test_reversed_brace_endpoints_are_matched_to_columns(brace):
+    spec, assumed = fixture_geometry()
+    assumed["brace_endpoints_m"][brace] = list(reversed(assumed["brace_endpoints_m"][brace]))
+    geometry = drawing.build_geometry(spec, assumed)
+    lines = {line.id: line for line in geometry.lines}
+    for record in geometry.hardware:
+        if record.source == f"P7_{brace}":
+            column = lines[record.target]
+            assert record.point_m[:2] == pytest.approx(column.start_m[:2], abs=1e-9)
+            assert column.start_m[2] <= record.point_m[2] <= column.end_m[2]
+
+
+@pytest.mark.parametrize("axis, delta_m", [(0, 0.01), (1, 0.01), (2, -1.0), (2, 2.0)])
+def test_brace_endpoint_must_lie_on_its_column(axis, delta_m):
+    spec, assumed = fixture_geometry()
+    point = list(assumed["brace_endpoints_m"]["side_left"][0])
+    point[axis] += delta_m
+    assumed["brace_endpoints_m"]["side_left"][0] = point
+    with pytest.raises(ValueError, match="brace"):
+        drawing.build_geometry(spec, assumed)
+
+
+@pytest.mark.parametrize("name", ["middle", "front_extra", "rear_extra"])
+def test_unknown_column_is_rejected_instead_of_creating_invalid_c01(name):
+    spec, assumed = fixture_geometry()
+    assumed["columns"][name] = {"base_m": (0, 0, 0), "top_m": (0, 0, 1)}
+    with pytest.raises(ValueError, match="column"):
+        drawing.build_geometry(spec, assumed)
+
+
+@pytest.mark.parametrize("view", ["front", "side", "plan", "3d"])
+def test_hardware_overlaps_use_tolerance_without_transitive_false_positives(view):
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    records = tuple(drawing.Hardware(name, "C01", "source", "target", (x, 0, 0))
+                    for name, x in (("A", 0), ("B", 0.75e-9), ("C", 1.5e-9)))
+    geometry = replace(geometry, hardware=records)
+    overlaps = drawing._hardware_overlaps(geometry, view)
+    groups = [set(ids) for _, ids in overlaps]
+    if view == "side":
+        assert any({"A", "B", "C"} <= group for group in groups)
+    else:
+        assert any({"A", "B"} <= group for group in groups)
+        assert any({"B", "C"} <= group for group in groups)
+        assert not any({"A", "C"} <= group for group in groups)
+
+
+def test_overlap_details_report_projected_and_3d_coordinates_in_mm():
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    records = tuple(drawing.Hardware(name, "C01", "source", "target", point)
+                    for name, point in (("A", (1, 0, 2)), ("B", (1, 0, 2 + 5e-10))))
+    details = drawing._notes(replace(geometry, hardware=records))
+    assert "(1000.0, 0.0, 2000.0): A, B" in details
+    assert "(1000.0, 2000.0): A, B" in details
+    assert "hardware overlaps (mm;" in details
+
+
+
+@pytest.mark.parametrize("view, axis", [("front", 0), ("side", 1), ("plan", 0), ("3d", 2)])
+@pytest.mark.parametrize("offset_m", [4e-5, 2e-9, -2e-9])
+def test_distinct_overlap_group_coordinates_retain_mm_precision(view, axis, offset_m):
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    first = [0.0, 0.0, 0.0]
+    second = first.copy()
+    second[axis] = offset_m
+    records = tuple(
+        drawing.Hardware(name, "C01", "source", "target", tuple(point))
+        for name, point in (("A", first), ("B", first), ("C", second), ("D", second))
+    )
+    geometry = replace(geometry, hardware=records)
+    assert [ids for _, ids in drawing._hardware_overlaps(geometry, view)] == [
+        ("A", "B"), ("C", "D")
+    ]
+    details = drawing._details_text(geometry)
+    header = f"{view.upper()} hardware overlaps (mm; projected except 3D):\n"
+    rows = details.split(header, 1)[1].splitlines()[:2]
+    parsed = [tuple(float(value) for value in row.split(":", 1)[0].strip("()").split(", "))
+              for row in rows]
+    assert parsed[0] != parsed[1]
+    for actual, (point, _) in zip(parsed, drawing._hardware_overlaps(geometry, view)):
+        assert actual == pytest.approx(tuple(value * 1000 for value in point), abs=1e-12)
+    assert rows[0].endswith(": A, B") and rows[1].endswith(": C, D")
+    assert "approximate" in details.lower()
+    assert "not surveyed" in details.lower()
