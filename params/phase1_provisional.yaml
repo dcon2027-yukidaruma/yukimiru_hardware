@@ -1,0 +1,53 @@
+# User-supplied hypothetical inputs, not approved material data or design values.
+# No existing model reads this file; do not use as an order or safety decision.
+provisional: true
+analysis_status: not_implemented
+notice: "暫定仮定値による試算の入力案。実材・立地・風荷重の確認が必要。未解析。"
+
+spf:
+  provisional: true
+  description: "無等級 SPF 38×89 mm。実材への適用は未確認。"
+  width_mm: 38.0
+  height_mm: 89.0
+  young_modulus_mpa: 7000.0
+  reference_bending_strength_mpa: 18.0
+  allowable_bending_short_term_mpa: 12.0
+  reference_shear_strength_mpa: 1.8
+  allowable_shear_short_term_mpa: 1.2
+
+wind:
+  provisional: true
+  reference_speed_m_s: 32.0
+  terrain_category: "III"
+  force_coefficient_uplift: -1.2
+  description: "設計者指定の全面一様・屋根面法線方向吹上げ仮定。適用性未確認。"
+  velocity_pressure_pa: null
+  roof_surface_pressure_pa: null
+  note: "速度圧算定式、地形条件等および係数の実物への適用は未検証。"
+
+wire:
+  provisional: true
+  description: "SUS304 7×19 φ3 mm 2本掛けの解析仮定。両線の荷重分担は未確認。"
+  effective_area_mm2: 7.07
+  young_modulus_mpa: 70000.0
+  initial_tension_n: 0.0
+  attachment: "各支柱のP3接合節点"
+  anchor_geometry: "各接合点から平面対角外向き、水平距離=接合点高さ、地面 z=0"
+  slack_stiffness: 0.0
+  note: "暫定入力 A×E = 494.9 kN。実材への適用は未確認。"
+
+support:
+  provisional: true
+  vertical: "上向き反力のみの圧縮専用接触"
+  horizontal: "接地中はXY固定、離床時に解除する暫定固着仮定。実際の地盤摩擦は未検証。"
+  restrain_horizontal_when_active: true
+  horizontal_friction_capacity: null
+  rotation: "自由"
+  analysis_status: "未実装。既存の6自由度固定モデルとは異なる。"
+
+analysis:
+  max_active_set_iterations: 10
+  snow_mass_kg: 500.0
+  assumed_roof_mass_kg: 30.0
+  wire_and_contact_solver: "not_implemented"
+  required_checks: "機構・非収束、力とモーメントの釣合い、接触とワイヤーの符号・相補条件"

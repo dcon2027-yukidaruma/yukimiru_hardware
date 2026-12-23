@@ -216,6 +216,35 @@ def test_p7_length_is_geometric():
     assert p7.cut_length_mm == pytest.approx(expected, abs=0.1)
 
 
+def test_brace_and_clamp_counts_reflect_confirmed_design():
+    """Three braces and their six clamps are design quantities, not CAE elements."""
+    items, _ = build_bom()
+    p7 = _find(items, "P7")
+    c02 = _find(items, "C02")
+    assert p7.qty == 3
+    assert c02.qty == 6
+    assert not p7.cae_element_id
+    assert not c02.cae_element_id
+    assert "未" in p7.notes
+    assert "側面" in p7.notes and "背面" in p7.notes
+
+
+def test_b02_anchor_is_not_ordered_under_current_plan():
+    items, _ = build_bom()
+    b02 = _find(items, "B02")
+    assert b02.qty == 0
+    assert "不採用" in b02.notes
+
+
+def test_wood_purchase_candidate_is_separate_from_analysis_material():
+    supplement = yaml.safe_load((ROOT / "bom" / "supplement.yaml").read_text(encoding="utf-8"))
+    wood = supplement["shop_conditions"]["wood_2x4"]
+    assert "SPF" in wood["spec"]
+    assert "再計算" in wood["status"]
+    items, _ = build_bom()
+    assert "スギ" in _find(items, "W02").spec
+
+
 def test_supplement_quantities_follow_params():
     """Supplement quantities expressed in terms of params must follow param changes."""
     spec = load_project_spec()

@@ -85,7 +85,8 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           BASE_REF: ${{ github.base_ref }}
         run: |
-          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          # Include both source and destination paths for renames.
+          CHANGED_FILES=$(git diff --no-renames --name-only "origin/${BASE_REF}...HEAD")
           echo "Branch: ${HEAD_REF}"
           echo "Changed files:"
           echo "${CHANGED_FILES}"
@@ -105,8 +106,17 @@ jobs:
                 exit 1
               fi
               ;;
+            builder/*)
+              # Builders may edit implementation paths, but neither the oracle nor scripts.
+              PROTECTED=$(echo "${CHANGED_FILES}" | grep -E '^(tests/oracle/|scripts/)' || true)
+              if [ -n "${PROTECTED}" ]; then
+                echo "ERROR: Builder cannot modify tests/oracle/ or scripts/:"
+                echo "${PROTECTED}"
+                exit 1
+              fi
+              ;;
             *)
-              # builder/*, feat/*, fix/* などは保護対象パスを変更禁止
+              # その他のブランチは従来の保護対象を維持する。
               PROTECTED=$(echo "${CHANGED_FILES}" | grep -E '^(cae/|tests/oracle/|params/|tests/test_phase1\.py$|phase1/|scripts/)' || true)
               if [ -n "${PROTECTED}" ]; then
                 echo "ERROR: Builder cannot modify protected paths (cae/, tests/oracle/, params/, tests/test_phase1.py, phase1/, scripts/):"

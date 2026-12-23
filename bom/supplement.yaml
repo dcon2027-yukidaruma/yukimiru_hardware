@@ -1,8 +1,8 @@
 shop_conditions:
   wood_2x4:
-    spec: "スギ無等級 2×4 (38x89)"
+    spec: "購入候補：SPF 2×4 (38x89)"
     display_name: "材木（2×4）"
-    status: "TBD: 現地購入予定。購入店舗・在庫長・切りしろ（切断代）は未確定。"
+    status: "購入候補はSPF。解析は旧条件のスギ物性を使用しており、SPFの等級・物性確認後に再計算が必要。購入店舗・在庫長・切りしろ（切断代）は未確定。"
     stock_length_mm: null
     cut_service: null
     kerf_mm: null
@@ -38,20 +38,20 @@ parts:
     category: "クランプ"
     name: "自在クランプ"
     spec: "仮設単管用自在クランプ"
-    qty: null
+    qty: 6
     unit: "pcs"
     stock_key: ""
-    notes: "X-Z面内斜めブレース P7 の両端接合に使用。params/materials.yaml 許容滑動荷重 3.43 kN。"
+    notes: "側面2本・背面1本の斜めブレース P7 の両端接合に使用。接合位置は未確認。params/materials.yaml 許容滑動荷重 3.43 kN。"
 
   - part_id: "P7"
     category: "ブレース"
-    name: "X-Z面内斜めブレース"
+    name: "側面・背面斜めブレース"
     spec: "STK500 単管（φ48.6×t2.4）"
     cut_length_mm: null
-    qty: null
+    qty: 3
     unit: "pcs"
     stock_key: "pipe_stk500"
-    notes: "桁行方向（X-Z面内）風荷重抵抗用。長さ導出式は暫定：P3支持点間の水平距離と前後柱の平均高さから sqrt(dx^2 + h^2) を仮定。実際の取り付け位置・高さ・列は未確認。専門家確認後に修正。"
+    notes: "側面左右各1本（側面図のP6）と背面1本。仮定端点はdocs/phase1_design_pending.md参照。表示長は旧仮定の暫定値で発注・切断に使用しない。CAEモデルには未反映。"
 
   - part_id: "B01"
     category: "基礎"
@@ -66,15 +66,15 @@ parts:
     category: "基礎"
     name: "基礎固定部材"
     spec: "要求仕様：引抜き耐力 2.0 kN 以上のアンカー、または総重量 200 kg 以上のおもり（製品仕様 TBD）"
-    qty: null
+    qty: 0
     unit: "set"
     stock_key: ""
-    notes: "固定ベース B01 への基礎固定一式。具体的な製品仕様・本数は専門家確認後に決定。"
+    notes: "旧案の基礎固定要求。B02アンカーとベースへのペグ直留めは不採用。ペグ4本とワイヤー4系統で引留め予定。接続詳細、地盤、ペグの抵抗力は未確認。B02行は旧案として残っており発注指示ではない。"
 
   - part_id: "W03"
     category: "ブロック"
     name: "ズレ止めブロック"
-    spec: "スギ 2×4 短尺 120 mm"
+    spec: "購入候補：SPF 2×4 短尺 120 mm（垂木の端材）"
     cut_length_mm: 120.0
     qty: null
     unit: "pcs"
@@ -119,6 +119,6 @@ assumptions:
     attached_bay: null
     height_start_mm: null
     height_end_mm: null
-    note: "暫定：P3支持点間の水平距離と前後柱の平均高さから sqrt(dx^2 + h^2) で長さを計算。実際の取り付け列・高さは未確認。専門家確認後に修正。"
+    note: "側面左右各1本と背面1本。暫定長は旧仮定による値で、各部材への適用は未確認。取り付け位置・高さ・個別の長さを確認する。側面図にはGL+150のP10横材も示されるが、本数・接合位置は未確認。"
 
 fastener_margin_ratio: 1.2
