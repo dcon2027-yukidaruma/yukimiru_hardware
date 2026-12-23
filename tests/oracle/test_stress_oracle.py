@@ -95,9 +95,19 @@ def _build_model(
         bcs = [BoundaryCondition(node_id=f"n{num_elements}", ux=True, uy=True, uz=True, rx=True, ry=True, rz=True)]
         free_nodes = ["n0"]
     elif boundary == "simply_supported":
+        # 一端の並進3成分で剛体並進を除去する。他端は部材軸の絶対値が
+        # 最大の全体並進成分だけを解放し、残り2成分で剛体曲げ回転を除く。
+        # 同じ軸の回転を一端で拘束すると、部材軸回りの剛体ねじりも除ける。
+        # 最大成分を選ぶことで、いずれの方向でも拘束が直交に近づきすぎない。
+        axis = int(np.argmax(np.abs(e_x)))
+        translations = ("ux", "uy", "uz")
+        rotations = ("rx", "ry", "rz")
         bcs = [
-            BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, rx=True),
-            BoundaryCondition(node_id=f"n{num_elements}", uy=True, uz=True),
+            BoundaryCondition(node_id="n0", ux=True, uy=True, uz=True, **{rotations[axis]: True}),
+            BoundaryCondition(
+                node_id=f"n{num_elements}",
+                **{name: True for index, name in enumerate(translations) if index != axis},
+            ),
         ]
         free_nodes = ["n0", f"n{num_elements}"]
     elif boundary == "fixed_both":
@@ -261,6 +271,64 @@ def test_end_equilibrium(coordinate_system: str) -> None:
 # ---------------------------------------------------------------------------
 # C3: 手計算の固定ケース
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "direction",
+    [
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 0.0, 1.0),
+        (1.0, 1.0e-8, -2.0e-8),
+        (1.0e-8, 1.0, -2.0e-8),
+        (1.0e-8, -2.0e-8, 1.0),
+        (1.0, 2.0, 3.0),
+        (-3.0, 2.0, 1.0),
+    ],
+)
+@pytest.mark.parametrize("shape", ["circular", "rectangular"])
+@pytest.mark.parametrize("num_elements", [1, 2, 8])
+def test_simply_supported_directions_analytical_stress(
+    direction: tuple[float, float, float], shape: str, num_elements: int,
+) -> None:
+    length_m = 2.0
+    load_n_m = 1000.0
+    roll_rad = 0.4
+    e_x = np.asarray(direction, dtype=float)
+    e_x /= np.linalg.norm(e_x)
+    axis = int(np.argmax(np.abs(e_x)))
+    support_axis = np.eye(3)[axis]
+    transverse = np.cross(e_x, support_axis)
+    if np.linalg.norm(transverse) == 0.0:
+        transverse = np.cross(e_x, np.eye(3)[(axis + 1) % 3])
+    transverse /= np.linalg.norm(transverse)
+    # 荷重を部材軸と解放した全体並進方向の両方に直交させる。
+    # この場合、斜め支持の軸反力はゼロで、単純支持の解析解を使える。
+    q_local = local_axes(e_x, roll_rad) @ (load_n_m * transverse)
+    section = _circ_section(0.05) if shape == "circular" else _rect_section(0.10, 0.18)
+    model, _ = _build_model(
+        length_m, e_x, roll_rad, section, "simply_supported", num_elements,
+        0.0, float(q_local[1]), float(q_local[2]), "local", 0.0, 0.0, 0.0,
+    )
+    result = solve_frame(model)
+
+    # 仕様 2-3: 中央曲げモーメントは w L^2 / 8、両端はゼロ。
+    moment_scale_nm = load_n_m * length_m**2
+    f_i = result.element_forces["b0"].node_i
+    f_j = result.element_forces[f"b{num_elements - 1}"].node_j
+    for component in (3, 4, 5):
+        assert abs(f_i[component]) / moment_scale_nm <= 1.0e-10
+        assert abs(f_j[component]) / moment_scale_nm <= 1.0e-10
+
+    if shape == "circular":
+        expected_pa = load_n_m * length_m**2 / (8.0 * section.section_modulus_y_m3)
+    else:
+        expected_pa = length_m**2 / 8.0 * (
+            abs(q_local[2]) / section.section_modulus_y_m3
+            + abs(q_local[1]) / section.section_modulus_z_m3
+        )
+    actual_pa = max(result.element_max_stress_pa.values())
+    assert abs(actual_pa - expected_pa) / expected_pa <= 1.0e-10
+
+
 def test_hand_calculated_rectangular() -> None:
     """矩形 b=h=0.1, L=2, 単純支持, qx=-30000, qy=-1000 → 最大応力 6.75e6 Pa。"""
     L = 2.0
