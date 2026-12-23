@@ -63,6 +63,6 @@ BOM は `params/`、`bom/supplement.yaml` と `case2` モデルを使用しま�
 
 CI は `main`、`develop`、`feat/**`、`oracle/**`、`builder/**`、`critic/**` への push、`main`・`develop` 宛ての PR、手動実行を対象とします。`ruff`、全テスト、ベンチマーク、YAML・CSV の確認を行い、ベンチマークのレポートを成果物として保存します。CAD/CAE バイナリや FreeCAD/OpenFOAM の検証はプレースホルダーです。
 
-PR のロール別パス制限では、`oracle/*` は `tests/oracle/`・`scripts/`・`docs/` のみ変更可能で、`critic/*` は追跡ファイルの変更を禁止します。それ以外のブランチは `cae/`、`tests/oracle/`、`params/`、`tests/test_phase1.py`、`phase1/`、`scripts/` を変更できません。現在の CI 制限は [開発オーケストレーション規約](.clinerules/00-orchestration.md) の Builder による `cae/` 修正手順と衝突するため、対象変更の PR 前に運用を確認してください。
+PR のロール別パス制限では、`oracle/*` は `tests/oracle/`・`scripts/`・`docs/` のみ変更可能で、`critic/*` は追跡ファイルの変更を禁止します。`builder/*` は `cae/`・`phase1/`・`params/` を変更できますが、`tests/oracle/` と `scripts/` は変更できません。それ以外のブランチの保護対象は従来どおりです。これらは PR のブランチ名・パスによる制限であり、人のレビューや GitHub のブランチ保護に代わるものではありません。[開発オーケストレーション規約](.clinerules/00-orchestration.md) に従い、オラクルの人手確認と main へのマージ後に Builder を起動します。
 
 大容量の CAD/CAE バイナリは Git ではなく Google Drive で管理する方針です。詳細は [Google Drive 連携案内](docs/drive_bridge.md) を参照してください。
