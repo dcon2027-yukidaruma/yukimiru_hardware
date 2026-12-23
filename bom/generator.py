@@ -50,11 +50,10 @@ def _element_length_mm(model, element) -> float:
 
 
 def _p7_brace_length_mm(spec) -> float:
-    """Derive the X-Z brace length from params.
+    """Return the legacy provisional brace length from params.
 
-    The brace runs in the X-Z plane between the two P3 support points.
-    Height is taken as the average of eave and ridge heights as a representative
-    single-brace length because P7 is listed as one piece.
+    The support span and average height are legacy assumptions. They are not
+    confirmed lengths for either the side braces or the rear brace.
     """
     s = spec.structure
     dx = float(s.p3_support_locations_x_mm[-1] - s.p3_support_locations_x_mm[0])
@@ -82,7 +81,10 @@ def _derive_bom_items(spec, materials, model, supplement: SupplementFile) -> lis
             cut_length_mm=_r1(float(s.purlin_load_span_mm)),
             qty=n_purlins,
             unit="pcs",
-            notes="params/project_spec.yaml の purlin_load_span_mm と purlin_locations_x_mm から導出。",
+            notes=(
+                "params/project_spec.yaml の寸法・位置から導出。"
+                "購入候補はSPFだが解析は旧条件のスギ物性を使用。SPF物性確認後に再計算が必要。"
+            ),
             source="params/project_spec.yaml: purlin_load_span_mm, purlin_locations_x_mm; materials.yaml: sugi_2x4",
             cae_element_id=", ".join(purlin_ids),
             quantity_basis=f"len(purlin_locations_x_mm) = {n_purlins} 本",
@@ -187,7 +189,7 @@ def _derive_bom_items(spec, materials, model, supplement: SupplementFile) -> lis
         )
     )
 
-    # C02 自在クランプ：P7 両端
+    # C02 自在クランプ：P7 両端。数量は確認済み設計に基づく。
     c02 = sup_by_id["C02"]
     items.append(
         BomItem(
@@ -196,12 +198,12 @@ def _derive_bom_items(spec, materials, model, supplement: SupplementFile) -> lis
             name=c02.name,
             spec=c02.spec,
             cut_length_mm=c02.cut_length_mm,
-            qty=2,
+            qty=c02.qty,
             unit=c02.unit,
             notes=c02.notes,
             source="bom/supplement.yaml",
-            cae_element_id="P7",
-            quantity_basis="専門家指定値（要確認）",
+            cae_element_id="",
+            quantity_basis=f"bom/supplement.yaml の設計数量 {c02.qty} 個（P7両端）",
         )
     )
 
@@ -212,7 +214,7 @@ def _derive_bom_items(spec, materials, model, supplement: SupplementFile) -> lis
     avg_height = (float(s.eave_height_mm) + float(s.ridge_height_mm)) / 2.0
     p7_basis = (
         f"暫定：sqrt(({dx:.1f})^2 + ({avg_height:.1f})^2) = {_r1(p7_length):.1f} mm。 "
-        "取り付け位置・高さ・列は未確認（assumptions.p7_brace を参照）。専門家確認後に修正。"
+        "側面・背面の各部材への適用、取り付け位置・高さは未確認。専門家確認後に修正。"
     )
     items.append(
         BomItem(
@@ -221,11 +223,11 @@ def _derive_bom_items(spec, materials, model, supplement: SupplementFile) -> lis
             name=p7.name,
             spec=p7.spec,
             cut_length_mm=_r1(p7_length),
-            qty=1,
+            qty=p7.qty,
             unit=p7.unit,
             notes=p7.notes,
-            source="params/project_spec.yaml: p3_support_locations_x_mm, eave_height_mm, ridge_height_mm",
-            cae_element_id="P7",
+            source="bom/supplement.yaml: P7数量; params/project_spec.yaml: 支持位置・柱高さ",
+            cae_element_id="",
             quantity_basis=p7_basis,
         )
     )
@@ -249,7 +251,7 @@ def _derive_bom_items(spec, materials, model, supplement: SupplementFile) -> lis
         )
     )
 
-    # B02 基礎固定部材
+    # B02 旧案の基礎固定部材（現案では不採用）
     b02 = sup_by_id["B02"]
     items.append(
         BomItem(
@@ -258,12 +260,12 @@ def _derive_bom_items(spec, materials, model, supplement: SupplementFile) -> lis
             name=b02.name,
             spec=b02.spec,
             cut_length_mm=b02.cut_length_mm,
-            qty=1,
+            qty=b02.qty,
             unit=b02.unit,
             notes=b02.notes,
             source="bom/supplement.yaml",
             cae_element_id="",
-            quantity_basis="専門家指定値（要確認）",
+            quantity_basis="現案ではB02アンカー不採用、基礎固定性能は未確認",
         )
     )
 
