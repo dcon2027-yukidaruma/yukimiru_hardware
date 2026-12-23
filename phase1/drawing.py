@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 
-from params.schema import load_project_spec
+from params.schema import load_materials, load_project_spec
 
 ROOT = Path(__file__).resolve().parent.parent
 Point = tuple[float, float, float]
@@ -39,6 +39,11 @@ class DrawingGeometry:
     specified_span_m: float
     eave_overhang_m: float
     ridge_overhang_m: float
+    pipe_diameter_m: float = 0.0
+    spf_width_m: float = 0.0
+    spf_height_m: float = 0.0
+    roof_surface_m: tuple[Point, ...] = ()
+    roof_width_m: float = 0.0
 
 
 def _point(value) -> Point:
@@ -55,7 +60,7 @@ def project_point(point: Point, view: str) -> tuple[float, float]:
     return point[i], point[j]
 
 
-def build_geometry(spec, provisional_geometry: dict) -> DrawingGeometry:
+def build_geometry(spec, provisional_geometry: dict, *, materials=None, spf=None) -> DrawingGeometry:
     """Build from structure fields and provisional coordinates, in metres.
 
     W02 extensions use specified overhangs along the support-node slope;
@@ -86,6 +91,7 @@ def build_geometry(spec, provisional_geometry: dict) -> DrawingGeometry:
         lines.append(Line(f"{part}_{name}", part, base, top))
         feet.append((f"B01_{name}", base))
         connections.append((f"C01?_{name}", top))
+    p3_lines = []
     for end in ("front", "rear"):
         left = _point(columns[f"{end}_left"]["top_m"])
         right = _point(columns[f"{end}_right"]["top_m"])
@@ -96,8 +102,10 @@ def build_geometry(spec, provisional_geometry: dict) -> DrawingGeometry:
         if not math.isclose(right[0], origin_x_m + support_m[1],
                             rel_tol=0, abs_tol=tolerance_m):
             raise ValueError(f"P3 {end} right support does not match specified locations")
-        lines.append(Line(f"P3_{end}", "P3", (origin_x_m, left[1], left[2]),
-                          (origin_x_m + p3_length_m, left[1], left[2])))
+        p3_line = Line(f"P3_{end}", "P3", (origin_x_m, left[1], left[2]),
+                       (origin_x_m + p3_length_m, left[1], left[2]))
+        p3_lines.append(p3_line)
+        lines.append(p3_line)
     front = _point(columns["front_left"]["top_m"])
     rear = _point(columns["rear_left"]["top_m"])
     dy_m, dz_m = rear[1] - front[1], rear[2] - front[2]
@@ -107,8 +115,14 @@ def build_geometry(spec, provisional_geometry: dict) -> DrawingGeometry:
     uy, uz = dy_m / span_m, dz_m / span_m
     eave_m = s.purlin_eave_overhang_mm / 1000
     ridge_m = s.purlin_ridge_overhang_mm / 1000
+    if not all(math.isfinite(value) and value >= 0 for value in (eave_m, ridge_m)):
+        raise ValueError("purlin overhangs must be finite and nonnegative")
     for index, x_mm in enumerate(s.purlin_locations_x_mm, 1):
         x_m = x_mm / 1000
+        if (not math.isfinite(x_m) or any(
+                x_m < line.start_m[0] - tolerance_m or x_m > line.end_m[0] + tolerance_m
+                for line in p3_lines)):
+            raise ValueError("purlin location must be finite and within both P3 members")
         a = (x_m, front[1], front[2])
         b = (x_m, rear[1], rear[2])
         connections.extend(((f"TC01?_W02_{index}_front", a),
@@ -132,10 +146,38 @@ def build_geometry(spec, provisional_geometry: dict) -> DrawingGeometry:
                                 ("FR_RL", "front_right", "rear_left")):
         lines.append(Line(f"VIRTUAL_{name}", "virtual", _point(columns[first]["top_m"]),
                           _point(columns[second]["top_m"])))
+    if materials is None:
+        materials = load_materials()
+    if spf is None:
+        with (ROOT / "params" / "phase1_provisional.yaml").open(encoding="utf-8") as stream:
+            spf = yaml.safe_load(stream)["spf"]
+    try:
+        dimensions_mm = (materials.materials[s.base_frame["material"]].circular_diameter_mm,
+                         spf["width_mm"], spf["height_mm"])
+        dimensions_m = tuple(float(value) / 1000 for value in dimensions_mm)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("missing or invalid section dimensions") from exc
+    if not all(math.isfinite(value) and value > 0 for value in dimensions_m):
+        raise ValueError("section dimensions must be finite and positive")
+    roof_width_m = float(s.overall_width_mm) / 1000
+    if not math.isfinite(roof_width_m) or roof_width_m <= 0:
+        raise ValueError("roof width must be finite and positive")
+    center_x_m = (p3_lines[0].start_m[0] + p3_lines[0].end_m[0]) / 2
+    # Surface follows the assumed W02 top, not an invented board thickness.
+    sign = 1 if uy >= 0 else -1
+    normal_y, normal_z = -uz * sign, uy * sign
+    half_height_m = dimensions_m[2] / 2
+    eave_yz = (front[1] - eave_m * uy + half_height_m * normal_y,
+               front[2] - eave_m * uz + half_height_m * normal_z)
+    ridge_yz = (rear[1] + ridge_m * uy + half_height_m * normal_y,
+                rear[2] + ridge_m * uz + half_height_m * normal_z)
+    left_x_m, right_x_m = center_x_m - roof_width_m / 2, center_x_m + roof_width_m / 2
+    surface = ((left_x_m, *eave_yz), (right_x_m, *eave_yz),
+               (right_x_m, *ridge_yz), (left_x_m, *ridge_yz))
     return DrawingGeometry(tuple(lines), tuple(anchor_points), tuple(joints),
                            tuple(feet), tuple(connections), s.p3_length_mm / 1000,
                            s.purlin_load_span_mm / 1000, s.purlin_span_mm / 1000,
-                           eave_m, ridge_m)
+                           eave_m, ridge_m, *dimensions_m, surface, roof_width_m)
 
 
 STYLES = {
@@ -204,6 +246,16 @@ def _notes(geometry: DrawingGeometry, view: str | None = None) -> str:
         "Dashed W02 ends are assumptions, NOT verified cut endpoints.",
         "B01/B04 IDs below are schematic mappings, not confirmed hardware:",
     ])
+    if geometry.roof_surface_m:
+        rows.extend([
+            f"Virtual roof deck surface width: overall_width_mm {geometry.roof_width_m * 1000:.1f} mm;",
+            "centered on front P3 midpoint in X; side edges assumed.",
+            "Eave/ridge edges follow assumed W02 ends, offset to W02 top normal to slope.",
+            "Surface only, no thickness, seams or fasteners; NOT evidence of plywood",
+            "stiffness or fastening. Actual edges and construction unverified.",
+        ])
+        rows.extend(f"Roof surface corner {index}: {_coordinate_text(point)}"
+                    for index, point in enumerate(geometry.roof_surface_m, 1))
     for line in lines:
         if line.kind == "W02_extension":
             endpoint = line.start_m if line.id.endswith("_eave") else line.end_m
@@ -220,7 +272,12 @@ def _notes(geometry: DrawingGeometry, view: str | None = None) -> str:
         "B03 dotted WIRE lines: assumed top-to-anchor, not verified B03 routing,",
         "length, quantity or hardware. B04 x: hypothetical, not field positions.",
         "Grey dashed roof diagonals: virtual analysis elements, NOT physical members.",
-        "Centerlines only; joint offsets and actual dimensions unverified.",
+        "Centerlines are model axes; colored outlines are assumed physical envelopes.",
+        f"Pipe outside diameter {geometry.pipe_diameter_m * 1000:.2f} mm; "
+        f"provisional SPF width/height {geometry.spf_width_m * 1000:.2f} / "
+        f"{geometry.spf_height_m * 1000:.2f} mm.",
+        "W02 width along X, height normal to its slope: assumed orientation.",
+        "No analysis; actual ends, interference and joint offsets unverified.",
     ])
     rows.append("Connection estimate coordinates (mm; hardware unverified):")
     rows.extend(f"{name}: {_coordinate_text(point)}"
@@ -248,7 +305,12 @@ def _figure_notes(view: str) -> str:
         "OR SAFETY DECISIONS",
         "",
         "All positions assumed, not surveyed.",
-        "Centerlines; joint offsets unverified.",
+        "Centerlines: model axes; outlines:",
+        "assumed physical envelopes, not joints.",
+        "W02 width X, height slope-normal:",
+        "assumed orientation; SPF provisional.",
+        "No analysis; ends, interference and",
+        "joint offsets unverified.",
         "P1/P2 heights omit joint corrections.",
         "P7 distances are NOT cut lengths.",
         "W02 ends and cut length unverified.",
@@ -258,6 +320,15 @@ def _figure_notes(view: str) -> str:
         "C01?/C02?/TC01? are estimates;",
         "hardware and locations unverified.",
         "Grey diagonals: virtual, not physical.",
+        *(["Matplotlib 3D depth is approximate;",
+           "exact occlusion of intersecting objects",
+           "is not guaranteed."] if view == "3d" else []),
+        *( ["Blue: virtual roof deck surface.",
+            "Width: overall_width_mm, centered on",
+            "front P3 midpoint; side edges assumed.",
+            "Eave/ridge: assumed W02 ends at top.",
+            "Surface only; NOT evidence of plywood",
+            "stiffness or fastening; no thickness."] if view in {"plan", "3d"} else [] ),
         "",
         references,
         "Full coordinates and assumptions:",
@@ -335,6 +406,184 @@ def _place_labels(fig, ax, geometry: DrawingGeometry, view: str) -> None:
             text.remove()
 
 
+def _cross(a: Point, b: Point) -> Point:
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+
+
+def _member_vertices(line: Line, geometry: DrawingGeometry) -> tuple[Point, ...]:
+    """Two end rings; W02 width X, height perpendicular to slope in YZ."""
+    length_m = line.length_m
+    if length_m == 0 or line.kind not in {"P1", "P2", "P3", "P7", "W02", "W02_extension"}:
+        return ()
+    axis = tuple((b - a) / length_m for a, b in zip(line.start_m, line.end_m))
+    if line.kind.startswith("W02"):
+        width = (1.0, 0.0, 0.0)
+        height = _cross(axis, width)
+        offsets = [tuple(sw * geometry.spf_width_m / 2 * width[i]
+                         + sh * geometry.spf_height_m / 2 * height[i] for i in range(3))
+                   for sw, sh in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    else:
+        reference = min(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                        key=lambda v: abs(sum(a * b for a, b in zip(axis, v))))
+        dot = sum(a * b for a, b in zip(axis, reference))
+        raw = tuple(reference[i] - dot * axis[i] for i in range(3))
+        norm = math.sqrt(sum(v * v for v in raw))
+        u = tuple(v / norm for v in raw)
+        v = _cross(axis, u)
+        radius_m = geometry.pipe_diameter_m / 2
+        offsets = [tuple(radius_m * (math.cos(t) * u[i] + math.sin(t) * v[i])
+                         for i in range(3)) for t in (2 * math.pi * j / 48 for j in range(48))]
+    return tuple(tuple(point[i] + offset[i] for i in range(3))
+                 for point in (line.start_m, line.end_m) for offset in offsets)
+
+
+def _projected_outline(vertices: tuple[Point, ...], view: str):
+    """Convex hull of projected end rings (including end-on views)."""
+    points = sorted(set(project_point(point, view) for point in vertices))
+    if len(points) < 3:
+        return points
+
+    def turn(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    def half(items):
+        hull = []
+        for point in items:
+            while len(hull) >= 2 and turn(hull[-2], hull[-1], point) <= 0:
+                hull.pop()
+            hull.append(point)
+        return hull
+
+    return half(points)[:-1] + half(reversed(points))[:-1]
+
+
+def _draw_envelope(ax, line: Line, geometry: DrawingGeometry, view: str):
+    from matplotlib.patches import Polygon
+
+    vertices = _member_vertices(line, geometry)
+    if not vertices:
+        return
+    color, style = STYLES[line.kind]
+    extension = line.kind == "W02_extension"
+    if view != "3d":
+        ax.add_patch(Polygon(_projected_outline(vertices, view), closed=True,
+                             facecolor=color, edgecolor=color, alpha=0.18 if extension else 0.3,
+                             linestyle=style, linewidth=0.8, zorder=1))
+        return
+
+    from mpl_toolkits.mplot3d import proj3d
+
+    class Face3D(Polygon):
+        def __init__(self, points):
+            self.points_3d = points
+            super().__init__([(0, 0)] * len(points), closed=True, facecolor=color,
+                             edgecolor=color, linewidth=0.25, linestyle=style,
+                             alpha=0.12 if extension else 0.25)
+
+        def do_3d_projection(self):
+            xs, ys, zs = proj3d.proj_transform(*zip(*self.points_3d), ax.get_proj())
+            self.set_xy(list(zip(xs, ys)))
+            return min(zs)
+
+    n = len(vertices) // 2
+    faces = [vertices[:n], vertices[n:]]
+    faces += [(vertices[i], vertices[(i + 1) % n], vertices[(i + 1) % n + n],
+               vertices[i + n]) for i in range(n)]
+    for face in faces:
+        ax.add_patch(Face3D(face))
+    ax.auto_scale_xyz(*zip(*vertices), had_data=True)
+
+
+def _enable_3d_depth_order(ax) -> None:
+    """Approximate painter ordering of whole 3D artists, including lines.
+
+    This cannot correctly resolve intersecting objects or overlapping depth ranges.
+    Recalculate on every draw so rotations and changes to limits are reflected.
+    """
+    if getattr(ax, "_roof_depth_order_enabled", False):
+        return
+    from mpl_toolkits.mplot3d import proj3d
+
+    original_draw = ax.draw
+
+    def draw(renderer):
+        ax.apply_aspect()
+        ax.M = ax.get_proj()
+        artists = [*ax.lines, *ax.patches, *ax.collections]
+        artists.extend(artist for artist in ax.artists
+                       if artist.get_gid() == "roof_surface")
+        depths = []
+        for artist in artists:
+            if not artist.get_visible():
+                continue
+            if hasattr(artist, "get_data_3d"):
+                coordinates = artist.get_data_3d()
+                if not len(coordinates[0]):
+                    continue
+                _, _, zs = proj3d.proj_transform(*coordinates, ax.M)
+                depth = sum(zs) / len(zs)
+            elif hasattr(artist, "do_3d_projection"):
+                depth = artist.do_3d_projection()
+            else:
+                continue
+            depths.append((depth, artist))
+        previous = [(artist, artist.get_zorder()) for _, artist in depths]
+        computed_zorder = ax.computed_zorder
+        try:
+            ax.computed_zorder = False
+            for index, (_, artist) in enumerate(sorted(depths, key=lambda item: item[0],
+                                                       reverse=True)):
+                artist.set_zorder(2.5 + index / (len(depths) + 1))
+            original_draw(renderer)
+        finally:
+            ax.computed_zorder = computed_zorder
+            for artist, zorder in previous:
+                artist.set_zorder(zorder)
+
+    ax.draw = draw
+    ax._roof_depth_order_enabled = True
+
+
+def _draw_roof_surface(ax, vertices: tuple[Point, ...], view: str) -> None:
+    from matplotlib.patches import Polygon
+
+    if not vertices or view not in {"plan", "3d"}:
+        return
+    if view == "plan":
+        surface = Polygon([project_point(point, view) for point in vertices], closed=True,
+                          facecolor="#4f9cc4", edgecolor="#34789d", alpha=0.2,
+                          linewidth=0.8, zorder=0.5)
+        ax.add_patch(surface)
+    else:
+        from matplotlib.artist import Artist
+        from mpl_toolkits.mplot3d import proj3d
+
+        class SurfaceArtist(Artist):
+            def do_3d_projection(self):
+                _, _, zs = proj3d.proj_transform(*zip(*self.vertices_m), ax.M)
+                return sum(zs) / len(zs)
+
+            def draw(self, renderer):
+                if not self.get_visible():
+                    return
+                xs, ys, _ = proj3d.proj_transform(*zip(*self.vertices_m), ax.get_proj())
+                polygon = Polygon(list(zip(xs, ys)), closed=True, facecolor="#4f9cc4",
+                                  edgecolor="#34789d", alpha=self.get_alpha(), linewidth=0.8,
+                                  transform=ax.transData)
+                polygon.set_clip_box(ax.bbox)
+                polygon.draw(renderer)
+
+        surface = SurfaceArtist()
+        surface.vertices_m = vertices
+        surface.set_alpha(0.2)
+        ax.add_artist(surface)
+        _enable_3d_depth_order(ax)
+        ax.auto_scale_xyz(*zip(*vertices), had_data=True)
+    surface.vertices_m = vertices
+    surface.set_gid("roof_surface")
+
+
 def make_figure(geometry: DrawingGeometry, view: str):
     """Render a single view using an ASCII-only font and explicit assumptions."""
     import matplotlib
@@ -352,7 +601,9 @@ def make_figure(geometry: DrawingGeometry, view: str):
     info.axis("off")
     info.text(0, 1, _figure_notes(view), transform=info.transAxes, va="top",
               family="DejaVu Sans Mono", fontsize=9, linespacing=1.3)
+    _draw_roof_surface(ax, geometry.roof_surface_m, view)
     for line in geometry.lines:
+        _draw_envelope(ax, line, geometry, view)
         color, style = STYLES[line.kind]
         if view == "3d":
             ax.plot(*zip(line.start_m, line.end_m), color=color, linestyle=style,
@@ -373,9 +624,8 @@ def make_figure(geometry: DrawingGeometry, view: str):
         ax.set_xlabel("X (m)")
         ax.set_ylabel("Y (m)")
         ax.set_zlabel("Z / GL (m)")
-        points = [p for line in geometry.lines for p in (line.start_m, line.end_m)]
-        extents = [max(p[i] for p in points) - min(p[i] for p in points) for i in range(3)]
-        ax.set_box_aspect(tuple(max(v, 0.01) for v in extents))
+        limits = (ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d())
+        ax.set_box_aspect(tuple(abs(high - low) for low, high in limits))
     else:
         ax.set_xlabel(labels[view][0])
         ax.set_ylabel(labels[view][1])
@@ -385,6 +635,9 @@ def make_figure(geometry: DrawingGeometry, view: str):
                  "red: P7 / C02?   purple: wire / peg?   grey: virtual\n"
                  "square: B01   x: B04?   circle: C02?   triangle: C01? / TC01?")
     fig.suptitle("INPUT GEOMETRY ONLY - PROVISIONAL - NOT A DESIGN DRAWING", fontsize=13)
+    if geometry.roof_surface_m and view in {"plan", "3d"}:
+        fig.text(0.68, 0.86, f"Roof width: {geometry.roof_width_m:.3f} m (input)",
+                 fontsize=9)
     if view != "3d":
         _place_labels(fig, ax, geometry, view)
     return fig

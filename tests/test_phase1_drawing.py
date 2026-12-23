@@ -151,11 +151,66 @@ def test_p3_supports_can_be_at_member_ends_with_translated_origin():
                 point = list(column[key])
                 point[0] = x_m
                 column[key] = point
+    spec.structure.purlin_locations_x_mm = [2000, 2000 + spec.structure.p3_length_mm]
     geometry = drawing.build_geometry(spec, assumed)
     for line in (line for line in geometry.lines if line.kind == "P3"):
         end = line.id.removeprefix("P3_")
         assert line.start_m == pytest.approx(assumed["columns"][f"{end}_left"]["top_m"])
         assert line.end_m == pytest.approx(assumed["columns"][f"{end}_right"]["top_m"])
+
+
+@pytest.mark.parametrize("x_mm", [-1, 1201, float("nan"), float("inf"), -float("inf")])
+def test_rejects_purlin_locations_outside_p3_or_nonfinite(x_mm):
+    spec, assumed = fixture_geometry()
+    spec.structure.purlin_locations_x_mm = [x_mm]
+    with pytest.raises(ValueError, match="purlin"):
+        drawing.build_geometry(spec, assumed)
+
+
+@pytest.mark.parametrize("field", ["purlin_eave_overhang_mm", "purlin_ridge_overhang_mm"])
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf"), -float("inf")])
+def test_rejects_negative_or_nonfinite_purlin_overhang(field, value):
+    spec, assumed = fixture_geometry()
+    setattr(spec.structure, field, value)
+    with pytest.raises(ValueError, match="overhang"):
+        drawing.build_geometry(spec, assumed)
+
+
+def test_purlin_locations_at_translated_p3_ends_and_zero_overhang():
+    spec, assumed = fixture_geometry()
+    shift_m = -3.0
+    for column in assumed["columns"].values():
+        for key in ("base_m", "top_m"):
+            x_m, y_m, z_m = column[key]
+            column[key] = (x_m + shift_m, y_m, z_m)
+    spec.structure.purlin_locations_x_mm = [shift_m * 1000,
+                                            shift_m * 1000 + spec.structure.p3_length_mm]
+    spec.structure.purlin_eave_overhang_mm = 0
+    spec.structure.purlin_ridge_overhang_mm = 0
+    geometry = drawing.build_geometry(spec, assumed)
+    estimates = dict(geometry.connection_estimates)
+    for index, x_mm in enumerate(spec.structure.purlin_locations_x_mm, 1):
+        for end in ("front", "rear"):
+            p3 = next(line for line in geometry.lines if line.id == f"P3_{end}")
+            point = estimates[f"TC01?_W02_{index}_{end}"]
+            expected = p3.start_m if index == 1 else p3.end_m
+            assert point == pytest.approx(expected)
+            assert point[0] == pytest.approx(x_mm / 1000)
+    assert all(line.length_m == 0 for line in geometry.lines if line.kind == "W02_extension")
+
+
+@pytest.mark.parametrize("end, x_mm", [("front", 0), ("rear", 1200)])
+def test_purlin_must_intersect_both_shifted_p3_members(end, x_mm):
+    spec, assumed = fixture_geometry()
+    shift_m = 0.1 if end == "front" else -0.1
+    for side in ("left", "right"):
+        column = assumed["columns"][f"{end}_{side}"]
+        for key in ("base_m", "top_m"):
+            x_m, y_m, z_m = column[key]
+            column[key] = (x_m + shift_m, y_m, z_m)
+    spec.structure.purlin_locations_x_mm = [x_mm]
+    with pytest.raises(ValueError, match="purlin"):
+        drawing.build_geometry(spec, assumed)
 
 
 def test_column_height_and_member_length_are_distinct():
@@ -218,8 +273,6 @@ def test_rendered_lines_match_geometry(view):
                 assert artist.get_ydata() == pytest.approx((a[1], b[1]))
     finally:
         plt.close(fig)
-
-
 def test_geometry_ignores_loads_and_solvers(monkeypatch):
     spec, assumed = fixture_geometry()
     expected = drawing.build_geometry(spec, assumed)
@@ -500,3 +553,327 @@ def test_invalid_export_dpi_does_not_create_output(tmp_path):
     with pytest.raises(ValueError, match="dpi must be positive"):
         drawing.export_drawings(drawing.build_geometry(spec, assumed), destination, dpi=0)
     assert not destination.exists()
+
+
+def test_section_inputs_control_outlines_and_axis_parallel_projection():
+    from params.schema import load_materials
+
+    spec, assumed = fixture_geometry()
+    materials = load_materials()
+    with (ROOT / "params" / "phase1_provisional.yaml").open(encoding="utf-8") as stream:
+        spf = yaml.safe_load(stream)["spf"]
+    geometry = drawing.build_geometry(spec, assumed, materials=materials, spf=spf)
+    pipe = next(line for line in geometry.lines if line.kind == "P1")
+    board = next(line for line in geometry.lines if line.kind == "W02")
+    plan = drawing._projected_outline(drawing._member_vertices(pipe, geometry), "plan")
+    assert max(x for x, _ in plan) - min(x for x, _ in plan) == pytest.approx(
+        materials.materials[spec.structure.base_frame["material"]].circular_diameter_mm / 1000)
+    front = drawing._projected_outline(drawing._member_vertices(board, geometry), "front")
+    assert max(x for x, _ in front) - min(x for x, _ in front) == pytest.approx(
+        spf["width_mm"] / 1000)
+    changed_materials = materials.model_copy(deep=True)
+    changed_materials.materials[spec.structure.base_frame["material"]].circular_diameter_mm *= 2
+    changed_spf = {**spf, "width_mm": spf["width_mm"] * 2,
+                   "height_mm": spf["height_mm"] * 2}
+    changed = drawing.build_geometry(spec, assumed, materials=changed_materials, spf=changed_spf)
+    updated_plan = drawing._projected_outline(drawing._member_vertices(pipe, changed), "plan")
+    assert max(x for x, _ in updated_plan) - min(x for x, _ in updated_plan) == pytest.approx(
+        2 * (max(x for x, _ in plan) - min(x for x, _ in plan)))
+    updated_front = drawing._projected_outline(drawing._member_vertices(board, changed), "front")
+    assert max(x for x, _ in updated_front) - min(x for x, _ in updated_front) == pytest.approx(
+        2 * (max(x for x, _ in front) - min(x for x, _ in front)))
+    original_vertices = drawing._member_vertices(board, geometry)
+    changed_vertices = drawing._member_vertices(board, changed)
+    assert math.dist(original_vertices[0], original_vertices[2]) * 2 == pytest.approx(
+        math.dist(changed_vertices[0], changed_vertices[2]))
+
+
+@pytest.mark.parametrize("view", ["front", "side", "plan", "3d"])
+def test_shapes_render_without_replacing_centerlines(view):
+    import matplotlib.pyplot as plt
+
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    fig = drawing.make_figure(geometry, view)
+    try:
+        ax = fig.axes[0]
+        assert len(ax.lines) == len(geometry.lines)
+        assert ax.patches
+        notes = drawing._figure_notes(view)
+        assert "Centerlines" in notes and "outlines" in notes
+        assert "unverified" in notes
+    finally:
+        plt.close(fig)
+
+
+def test_invalid_section_dimensions_are_rejected():
+    from params.schema import load_materials
+
+    spec, assumed = fixture_geometry()
+    materials = load_materials()
+    for width in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="section"):
+            drawing.build_geometry(spec, assumed, materials=materials,
+                                   spf={"width_mm": width, "height_mm": 89})
+
+
+def test_end_on_rectangular_section_and_extension_rendering():
+    import matplotlib.pyplot as plt
+
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    line = drawing.Line("test", "W02", (0, 0, 0), (0, 1, 0))
+    end_on = drawing._projected_outline(drawing._member_vertices(line, geometry), "front")
+    assert max(x for x, _ in end_on) - min(x for x, _ in end_on) == pytest.approx(
+        geometry.spf_width_m)
+    assert max(y for _, y in end_on) - min(y for _, y in end_on) == pytest.approx(
+        geometry.spf_height_m)
+    extension = replace(line, kind="W02_extension")
+    fig, ax = plt.subplots()
+    try:
+        drawing._draw_envelope(ax, extension, geometry, "front")
+        assert ax.patches[0].get_linestyle() == "--"
+        assert not drawing._member_vertices(replace(line, kind="wire"), geometry)
+        assert not drawing._member_vertices(replace(line, kind="virtual"), geometry)
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("diameter_m, anchors", [
+    (0.4, ()),
+    (0.001, (("outside", (2.0, -3.0, 4.0)),)),
+])
+def test_3d_box_aspect_matches_displayed_axis_ranges(diameter_m, anchors):
+    import matplotlib.pyplot as plt
+
+    geometry = drawing.DrawingGeometry(
+        lines=(drawing.Line("pipe", "P3", (0, 0, 0), (1, 0, 0)),),
+        anchors=anchors, brace_joints=(), feet=(), connection_estimates=(),
+        p3_cut_length_m=1, cut_length_m=1, specified_span_m=1,
+        eave_overhang_m=0, ridge_overhang_m=0, pipe_diameter_m=diameter_m,
+    )
+    fig = drawing.make_figure(geometry, "3d")
+    try:
+        ax = fig.axes[0]
+        for _ in range(2):
+            fig.canvas.draw()
+            limits = (ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d())
+            scales = [aspect / abs(high - low)
+                      for aspect, (low, high) in zip(ax.get_box_aspect(), limits)]
+            assert scales == pytest.approx([scales[0]] * 3)
+    finally:
+        plt.close(fig)
+
+
+def test_three_dimensional_envelopes_have_input_vertices_and_fit_limits():
+    import matplotlib.pyplot as plt
+
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    fig = drawing.make_figure(geometry, "3d")
+    try:
+        ax = fig.axes[0]
+        fig.canvas.draw()
+        actual = {tuple(vertex) for patch in ax.patches for vertex in patch.points_3d}
+        expected = {vertex for line in geometry.lines
+                    for vertex in drawing._member_vertices(line, geometry)}
+        assert actual == expected
+        for point in expected:
+            for coordinate, (low, high) in zip(point, (ax.get_xlim(), ax.get_ylim(),
+                                                        ax.get_zlim())):
+                assert low <= coordinate <= high
+    finally:
+        plt.close(fig)
+
+
+def test_roof_surface_width_endpoints_and_rafter_top():
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    vertices = geometry.roof_surface_m
+    assert len(vertices) == 4
+    width_m = spec.structure.overall_width_mm / 1000
+    p3 = next(line for line in geometry.lines if line.id == "P3_front")
+    center_m = (p3.start_m[0] + p3.end_m[0]) / 2
+    assert [point[0] for point in vertices] == pytest.approx(
+        [center_m - width_m / 2, center_m + width_m / 2,
+         center_m + width_m / 2, center_m - width_m / 2])
+    support = next(line for line in geometry.lines if line.id == "W02_1_support")
+    axis_y = (support.end_m[1] - support.start_m[1]) / support.length_m
+    axis_z = (support.end_m[2] - support.start_m[2]) / support.length_m
+    normal = (0, -axis_z, axis_y)
+    if normal[2] < 0:
+        normal = tuple(-v for v in normal)
+    eave = next(line.start_m for line in geometry.lines if line.id == "W02_1_eave")
+    ridge = next(line.end_m for line in geometry.lines if line.id == "W02_1_ridge")
+    for vertex, endpoint in zip(vertices, (eave, eave, ridge, ridge)):
+        assert vertex[1:] == pytest.approx(tuple(
+            endpoint[i] + normal[i] * geometry.spf_height_m / 2 for i in (1, 2)))
+    for line in geometry.lines:
+        if line.kind.startswith("W02"):
+            for point in drawing._member_vertices(line, geometry):
+                offset = sum((point[i] - vertices[0][i]) * normal[i] for i in range(3))
+                assert offset <= 1e-12
+    assert math.dist(vertices[0], vertices[3]) == pytest.approx(math.dist(eave, ridge))
+
+
+def test_roof_surface_tracks_width_geometry_and_section():
+    spec, assumed = fixture_geometry()
+    original = drawing.build_geometry(spec, assumed, spf={"width_mm": 38, "height_mm": 89})
+    spec.structure.overall_width_mm += 400
+    spec.structure.purlin_eave_overhang_mm += 50
+    spec.structure.purlin_ridge_overhang_mm += 30
+    for column in assumed["columns"].values():
+        for key in ("base_m", "top_m"):
+            x, y, z = column[key]
+            column[key] = (x + 2, y, z + 0.2)
+    spec.structure.purlin_locations_x_mm = [x + 2000 for x in spec.structure.purlin_locations_x_mm]
+    changed = drawing.build_geometry(spec, assumed, spf={"width_mm": 60, "height_mm": 120})
+    a, b, c, d = changed.roof_surface_m
+    assert b[0] - a[0] == pytest.approx(spec.structure.overall_width_mm / 1000)
+    assert (a[0] + b[0]) / 2 == pytest.approx(
+        (original.roof_surface_m[0][0] + original.roof_surface_m[1][0]) / 2 + 2)
+    assert math.dist(a, d) == pytest.approx(
+        math.dist(original.roof_surface_m[0], original.roof_surface_m[3]) + 0.08)
+    assert a[2] != pytest.approx(original.roof_surface_m[0][2])
+    assert c[0] == pytest.approx(b[0])
+
+
+@pytest.mark.parametrize("view", ["front", "side", "plan", "3d"])
+def test_roof_surface_rendering_and_annotation(view):
+    import matplotlib.pyplot as plt
+
+    spec, assumed = fixture_geometry()
+    geometry = drawing.build_geometry(spec, assumed)
+    fig = drawing.make_figure(geometry, view)
+    try:
+        ax, info = fig.axes
+        surfaces = [artist for artist in ax.get_children() if artist.get_gid() == "roof_surface"]
+        assert len(surfaces) == (1 if view in {"plan", "3d"} else 0)
+        if surfaces:
+            assert 0 < surfaces[0].get_alpha() < 1
+            assert surfaces[0].vertices_m == geometry.roof_surface_m
+            fig.canvas.draw()
+            for text in [*info.texts, *ax.texts, ax.title, fig._suptitle]:
+                box = text.get_window_extent(fig.canvas.get_renderer())
+                assert fig.bbox.contains(box.x0, box.y0)
+                assert fig.bbox.contains(box.x1, box.y1)
+            notes = info.texts[0].get_text()
+            assert "overall_width_mm" in notes
+            assert "P3 midpoint" in notes and "W02 ends" in notes
+            assert "NOT evidence" in notes
+            assert any(f"{geometry.roof_width_m:.3f} m" in text.get_text()
+                       for text in fig.texts)
+            if view == "plan":
+                expected = [drawing.project_point(point, "plan")
+                            for point in geometry.roof_surface_m]
+                for actual, point in zip(surfaces[0].get_xy()[:4], expected):
+                    assert actual == pytest.approx(point)
+            for point in geometry.roof_surface_m:
+                limits = (ax.get_xlim(), ax.get_ylim(), ax.get_zlim()) if view == "3d" else (
+                    ax.get_xlim(), ax.get_ylim())
+                for coordinate, (low, high) in zip(point, limits):
+                    assert low <= coordinate <= high
+        details = drawing._details_text(geometry)
+        assert "overall_width_mm" in details and "P3 midpoint" in details
+        assert "W02" in details and "NOT evidence" in details
+        for index, vertex in enumerate(geometry.roof_surface_m, 1):
+            assert f"Roof surface corner {index}: {drawing._coordinate_text(vertex)}" in details
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("width", [0, -1, float("nan"), float("inf")])
+def test_roof_surface_rejects_invalid_width(width):
+    spec, assumed = fixture_geometry()
+    spec.structure.overall_width_mm = width
+    with pytest.raises(ValueError, match="roof width"):
+        drawing.build_geometry(spec, assumed)
+
+
+def test_roof_surface_follows_modified_slope_and_not_spf_width():
+    spec, assumed = fixture_geometry()
+    for side in ("left", "right"):
+        column = assumed["columns"][f"rear_{side}"]
+        x, y, z = column["top_m"]
+        column["top_m"] = (x, y, z + 0.3)
+    narrow = drawing.build_geometry(spec, assumed, spf={"width_mm": 38, "height_mm": 89})
+    wide = drawing.build_geometry(spec, assumed, spf={"width_mm": 90, "height_mm": 89})
+    assert narrow.roof_surface_m == wide.roof_surface_m
+    line = next(line for line in narrow.lines if line.id == "W02_1_support")
+    normal = (0, -(line.end_m[2] - line.start_m[2]) / line.length_m,
+              (line.end_m[1] - line.start_m[1]) / line.length_m)
+    for member in narrow.lines:
+        if member.kind.startswith("W02"):
+            for point in drawing._member_vertices(member, wide):
+                assert sum((point[i] - wide.roof_surface_m[0][i]) * normal[i]
+                           for i in range(3)) <= 1e-12
+
+
+def test_rendered_roof_surface_tracks_width_input():
+    import matplotlib.pyplot as plt
+
+    spec, assumed = fixture_geometry()
+    original = drawing.build_geometry(spec, assumed)
+    spec.structure.overall_width_mm += 500
+    changed = drawing.build_geometry(spec, assumed)
+    figures = [drawing.make_figure(geometry, "plan") for geometry in (original, changed)]
+    try:
+        widths_m = []
+        for fig in figures:
+            surface = next(artist for artist in fig.axes[0].get_children()
+                           if artist.get_gid() == "roof_surface")
+            xs = [point[0] for point in surface.get_xy()]
+            widths_m.append(max(xs) - min(xs))
+        assert widths_m[1] - widths_m[0] == pytest.approx(0.5)
+    finally:
+        for fig in figures:
+            plt.close(fig)
+
+
+@pytest.mark.parametrize("elev", [90, -90, 60, -60])
+def test_3d_roof_composites_lines_by_view_depth(elev):
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from mpl_toolkits.mplot3d import proj3d
+
+    fig = plt.figure(figsize=(4, 4), dpi=100)
+    try:
+        ax = fig.add_subplot(projection="3d")
+        surface = ((-1., -1., 0.), (1., -1., 0.), (1., 1., 0.), (-1., 1., 0.))
+        drawing._draw_roof_surface(ax, surface, "3d")
+        roof = next(artist for artist in ax.get_children() if artist.get_gid() == "roof_surface")
+        points = [(0, -0.4, -0.5), (0, 0.4, 0.5)]
+        for _, y, z in points:
+            ax.plot([-0.5, 0.5], [y, y], [z, z], color="red", linewidth=8)
+        ax.set_xlim(-2, 2)
+        ax.set_ylim(-2, 2)
+        ax.set_zlim(-2, 2)
+        ax.view_init(elev=elev, azim=-90)
+        ax.set_axis_off()
+
+        def pixels():
+            fig.canvas.draw()
+            image = np.asarray(fig.canvas.buffer_rgba())
+            result = []
+            for point in points:
+                x, y, _ = proj3d.proj_transform(*point, ax.get_proj())
+                px, py = ax.transData.transform((x, y))
+                result.append(image[image.shape[0] - 1 - round(py), round(px), :3].copy())
+            return result
+
+        with_roof = pixels()
+        roof.set_visible(False)
+        without_roof = pixels()
+        for point, actual, original in zip(points, with_roof, without_roof):
+            if point[2] * elev < 0:
+                assert int(actual[2]) >= int(original[2]) + 20, (actual, original)
+            else:
+                assert actual == pytest.approx(original, abs=2)
+    finally:
+        plt.close(fig)
+
+
+def test_3d_figure_notes_disclose_depth_approximation():
+    notes = drawing._figure_notes("3d")
+    assert "depth" in notes.lower() and "approx" in notes.lower()
+    assert "intersect" in notes.lower() and "not guaranteed" in notes.lower()
